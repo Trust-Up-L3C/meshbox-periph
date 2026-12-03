@@ -22,6 +22,11 @@
 //   pin, raw level and whether the firmware reads it as active), for v2 board bring-up. Read-only.
 // V2-L1.3 (2026-12-03): "?" reports whether Bluetooth is compiled in. Deployed builds use the
 //   platformio environment "deploy" (-D MESHBOX_NO_BLE); the default environment is the bench build.
+// V2-B.1 (2026-12-03): button rings. PCA9685 at 0x40, outputs 0-3 = rings 1-4, HIGH = on, totem-pole.
+//   Four independent fades. Frame cmd=4: p2 = ring mask (bits 0-3) | p3 = brightness 0-255 |
+//   p4 = fade time in 0.1 s (0 = instant) | p5 = mode (0 = hold, 1 = breathe) | p6..7 = secs LE (0 = until changed).
+//   Console: L mask bright fade mode [secs]   e.g. "L 1 255 10 0" = ring 1 to full over 1 s; "L 15 0 5 0" = all off.
+//   WRITTEN BEFORE ANY BREAKOUT WAS CONNECTED: the logic ran on a host stand-in only, never on a PCA9685.
 // NOT in V2-A (stubs only): button rings (PCA9685), lock (ADR-11), screen.
 //
 // Frame (8 bytes): ver=1 | cmd | p2 | p3 | p4 | p5 | p6 | p7
@@ -52,7 +57,7 @@
 #define LINK_BAUD 115200
 #define SDA_PIN 5
 #define SCL_PIN 6
-#define FW_VERSION "V2-L1.3"
+#define FW_VERSION "V2-B.1"
 #define GPIO3_PIN 3            // v1: LED data.  v2: screen backlight (must be LOW at boot).
 
 #define V2_LED1_PIN 1          // v2 LED port 1 (D0). v1: J1 pin 11, bench strip 2 only.
@@ -178,13 +183,98 @@ static void mcpInit(uint8_t addr) {
   mcpWrite(addr, 0x0C, 0x00); mcpWrite(addr, 0x0D, 0x00);   // GPPUA/B: no internal pull-ups (boards have their own)
   if (addr == MCP_BRK) mcpWrite(addr, 0x0A, 0x04);          // IOCON: INT pin open-drain (v2 main board has the pull-up)
 }
+// ---------------- button rings (PCA9685 on the breakout) ----------------
+#define PCA_MODE1 0x00
+#define PCA_MODE2 0x01
+#define PCA_LED0 0x06            // channel n starts at 0x06 + 4n: ON_L, ON_H, OFF_L, OFF_H
+#define PCA_ALL_OFF_H 0xFD
+#define PCA_PRESCALE 0xFE
+#define PCA_PRESCALE_1KHZ 5      // 25 MHz / (4096 * 1 kHz) - 1
+#define RING_COUNT 4
+struct Ring {
+  uint16_t cur, target, peak;    // 0..65535 linear level
+  uint16_t step;                 // level change per tick; 0 = jump
+  uint8_t mode;                  // 0 hold, 1 breathe
+  uint32_t endAtMs;              // 0 = no time limit
+  int16_t lastDuty;              // last duty written to the chip; -1 = unknown
+};
+static Ring ring[RING_COUNT];
+
+static bool pcaWrite(uint8_t reg, const uint8_t *v, uint8_t n) {
+  Wire.beginTransmission(PCA_RINGS); Wire.write(reg); Wire.write(v, n); return Wire.endTransmission() == 0;
+}
+static bool pcaWrite1(uint8_t reg, uint8_t v) { return pcaWrite(reg, &v, 1); }
+// Order matters (Rob's rev C start-up order): everything off, then frequency, then output mode, then wake.
+static bool ringsInit() {
+  bool ok = pcaWrite1(PCA_ALL_OFF_H, 0x10);            // every output fully off
+  ok = ok && pcaWrite1(PCA_MODE1, 0x11);               // sleep (prescale is writable only asleep); keep all-call
+  ok = ok && pcaWrite1(PCA_PRESCALE, PCA_PRESCALE_1KHZ);
+  ok = ok && pcaWrite1(PCA_MODE2, 0x04);               // totem-pole, not inverted
+  ok = ok && pcaWrite1(PCA_MODE1, 0x21);               // wake, register auto-increment, keep all-call (0x70)
+  delay(1);                                            // oscillator start-up
+  for (int i = 0; i < RING_COUNT; i++) { ring[i] = Ring(); ring[i].lastDuty = -1; }
+  Serial.println(ok ? "rings: driver 0x40 initialised, all rings off" : "rings: driver 0x40 did not accept its setup");
+  return ok;
+}
+static uint16_t ringDuty(uint16_t level) { return (uint16_t)(((uint32_t)level * level) >> 20); }   // square law, 0..4095
+static bool ringWrite(uint8_t i, uint16_t duty) {
+  uint8_t b[4] = {0, 0, (uint8_t)(duty & 0xFF), (uint8_t)(duty >> 8)};
+  if (duty == 0) { b[2] = 0; b[3] = 0x10; }            // full off
+  else if (duty >= 4095) { b[1] = 0x10; b[2] = 0; b[3] = 0; }   // full on
+  return pcaWrite(PCA_LED0 + 4 * i, b, 4);
+}
+static void ringsCommand(uint8_t mask, uint8_t bright, uint8_t fadeTenths, uint8_t mode, uint16_t secs) {
+  if (!pcaPresent) { Serial.println("rings: no driver at 0x40, command ignored"); return; }
+  if (mode > 1) { Serial.printf("rings: unknown mode %u\n", mode); return; }
+  uint32_t fadeMs = (uint32_t)fadeTenths * 100;
+  uint16_t peak = (uint16_t)bright * 257;
+  for (int i = 0; i < RING_COUNT; i++) {
+    if (!(mask & (1 << i))) continue;
+    Ring &r = ring[i];
+    uint32_t st = fadeMs ? (65535UL * FRAME_MS) / fadeMs : 0;
+    r.step = fadeMs ? (uint16_t)(st ? st : 1) : 0;
+    r.peak = peak; r.target = peak; r.mode = (mode == 1 && fadeMs && bright) ? 1 : 0;
+    r.endAtMs = secs ? millis() + (uint32_t)secs * 1000UL : 0;
+    if (r.endAtMs == 0 && secs) r.endAtMs = 1;
+    Serial.printf("ring %d: %s to %u, fade %lu ms, %s\n", i + 1, r.mode ? "breathe" : "level", bright, (unsigned long)fadeMs,
+                  secs ? "timed" : "until changed");
+  }
+}
+static void ringsTick() {
+  static uint32_t last = 0;
+  uint32_t now = millis();
+  if (!pcaPresent || now - last < FRAME_MS) return;
+  last = now;
+  for (int i = 0; i < RING_COUNT; i++) {
+    Ring &r = ring[i];
+    if (r.endAtMs && (int32_t)(now - r.endAtMs) >= 0) { r.endAtMs = 0; r.mode = 0; r.target = 0; Serial.printf("ring %d: time up, fading off\n", i + 1); }
+    if (r.cur != r.target) {
+      if (r.step == 0) r.cur = r.target;
+      else if (r.cur < r.target) r.cur = (r.target - r.cur <= r.step) ? r.target : r.cur + r.step;
+      else                       r.cur = (r.cur - r.target <= r.step) ? r.target : r.cur - r.step;
+    } else if (r.mode == 1) r.target = (r.target == 0) ? r.peak : 0;      // breathe: turn round at each end
+    uint16_t duty = ringDuty(r.cur);
+    if ((int16_t)duty == r.lastDuty) continue;
+    if (ringWrite(i, duty)) r.lastDuty = (int16_t)duty;
+    else { pcaPresent = false; Serial.println("i2c: lost 0x40 (rings)"); return; }   // re-probe will set it up again
+  }
+}
+static void ringsPrint() {
+  if (!pcaPresent) { Serial.println("rings: no driver at 0x40"); return; }
+  Serial.printf("rings: level now/target (0-255)  1: %u/%u  2: %u/%u  3: %u/%u  4: %u/%u\n",
+                ring[0].cur >> 8, ring[0].target >> 8, ring[1].cur >> 8, ring[1].target >> 8,
+                ring[2].cur >> 8, ring[2].target >> 8, ring[3].cur >> 8, ring[3].target >> 8);
+}
+
 static void i2cProbe(bool verbose) {
   bool m = i2cPresent(MCP_MAIN), b = i2cPresent(MCP_BRK), p = i2cPresent(PCA_RINGS);
   if (m && !mainPresent) mcpInit(MCP_MAIN);
   if (b && !brkPresent) mcpInit(MCP_BRK);
   if (verbose || m != mainPresent || b != brkPresent || p != pcaPresent)
     Serial.printf("i2c: main(0x27)=%s breakout(0x26)=%s rings(0x40)=%s\n", m ? "yes" : "NO", b ? "yes" : "no", p ? "yes" : "no");
+  bool pcaNew = p && !pcaPresent;
   mainPresent = m; brkPresent = b; pcaPresent = p;
+  if (pcaNew && !ringsInit()) pcaPresent = false;      // set up the ring driver each time it appears
 }
 
 // Full bus scan for bring-up. Read-only: an empty write to each address, nothing is configured.
@@ -492,6 +582,7 @@ static void handleFrame(const uint8_t *f, size_t n, const char *src) {
       if (f[7] == 0 || f[7] == cfg.group) patternStart(stripMask(f[2]), f[2] & 0x3F, f[3], f[4], f[5], f[6], OWNER_CMD);
       else Serial.printf("  group %u != mine (%u), ignored\n", f[7], cfg.group);
       break;
+    case 4:  ringsCommand(f[2] & 0x0F, f[3], f[4], f[5], f[6] | (f[7] << 8)); break;
     case 0x10: Serial.printf("  event source=%u state=%u\n", f[2], f[3]); eventReact(f[2], f[3]); break;
     case LOCK_CMD_OPEN: case LOCK_CMD_CANCEL: lockHandle(f, n, strcmp(src, "link") == 0); break;
     case LOCK_CMD_RESULT: Serial.println("  lock result from another box (ignored)"); break;
@@ -640,10 +731,12 @@ static void handleLine(const String &s) {
   const char *t = s.c_str() + 1;
   switch (s[0]) {
     case 'X': case 'x': patternStop(3, "console"); return;
-    case '?': hwPrint(); cfgPrint(); lockPrint(); i2cProbe(true); return;
+    case '?': hwPrint(); cfgPrint(); lockPrint(); ringsPrint(); i2cProbe(true); return;
     case 'I': case 'i': i2cProbe(true); return;
     case 'S': case 's': i2cScan(); return;
     case 'R': case 'r': inputsPrint(); return;
+    case 'L': case 'l': { int n = sscanf(t, "%d %d %d %d %d", &a, &b, &c, &d, &e);
+      if (n >= 4 && a >= 0 && a <= 15 && b >= 0 && b <= 255 && c >= 0 && c <= 255) { ringsCommand((uint8_t)a, (uint8_t)b, (uint8_t)c, (uint8_t)d, n == 5 ? (uint16_t)e : 0); return; } break; }
     case 'K': case 'k': lockConsole(t); return;
     case 'E': case 'e': { int n = sscanf(t, "%d %d", &a, &b); if (n >= 1) { emitEvent((uint8_t)a, n == 2 ? (uint8_t)b : 0); return; } break; }
     case 'C': case 'c': { int n = sscanf(t, "%d %d %d %d %d", &a, &b, &c, &d, &e);
@@ -656,7 +749,7 @@ static void handleLine(const String &s) {
     case 'G': case 'g': if (sscanf(t, "%d", &a) == 1 && a >= 0 && a <= 255) { cfg.group = a; cfgSave(); cfgPrint(); return; } break;
     case 'H': case 'h': if (sscanf(t, "%d", &a) == 1 && a >= 0 && a <= 2) { cfg.hw = a; cfgSave(); Serial.println("hardware setting saved; rebooting to apply"); delay(200); ESP.restart(); } break;
   }
-  Serial.println("? P pat r g b secs [strip] | C r g b secs [strip] | X | E src [state] | N px1 | M px2 | B bright | G group | H hw | K (lock) | I | S (i2c scan) | R (raw inputs) | ?");
+  Serial.println("? P pat r g b secs [strip] | C r g b secs [strip] | X | E src [state] | N px1 | M px2 | B bright | G group | H hw | K (lock) | I | S (i2c scan) | R (raw inputs) | L mask bright fade mode [secs] (rings) | ?");
 }
 
 // ---------------- setup / loop ----------------
@@ -694,5 +787,6 @@ void loop() {
   if (blePending) { uint8_t f[8]; uint8_t n = bleLen; memcpy(f, bleFrame, n); blePending = false; handleFrame(f, n, "ble"); }
   while (Serial.available()) { char c = Serial.read(); if (c == '\n' || c == '\r') { handleLine(line); line = ""; } else if (line.length() < 128) line += c; }
   patternTick(0); patternTick(1);
+  ringsTick();
   stripsFlush();
 }

@@ -18,6 +18,8 @@
 //   Needs radio firmware L0 (ec7ccc4 or later) on this box: older radios cut frames to 8 bytes.
 // V2-L1.1 (2026-12-03): console "S" = full I2C bus scan (0x08-0x77) for v2 board bring-up;
 //   lock self-test line reworded (it was exactly 64 bytes and stuck in the USB buffer).
+// V2-L1.2 (2026-12-03): console "R" = raw input readout (every input of the active profile with its
+//   pin, raw level and whether the firmware reads it as active), for v2 board bring-up. Read-only.
 // NOT in V2-A (stubs only): button rings (PCA9685), lock (ADR-11), screen.
 //
 // Frame (8 bytes): ver=1 | cmd | p2 | p3 | p4 | p5 | p6 | p7
@@ -48,7 +50,7 @@
 #define LINK_BAUD 115200
 #define SDA_PIN 5
 #define SCL_PIN 6
-#define FW_VERSION "V2-L1.1"
+#define FW_VERSION "V2-L1.2"
 #define GPIO3_PIN 3            // v1: LED data.  v2: screen backlight (must be LOW at boot).
 
 #define V2_LED1_PIN 1          // v2 LED port 1 (D0). v1: J1 pin 11, bench strip 2 only.
@@ -560,6 +562,35 @@ static void pollInputs() {
   }
 }
 
+// Raw readout for bring-up. Read-only: reads the two port registers of each expander, changes nothing,
+// and does not touch the debounce state or send events.
+static void inputsPrint() {
+  Serial.printf("inputs, profile %s:\n", prof->name);
+  const uint8_t addrs[2] = {MCP_MAIN, MCP_BRK};
+  uint8_t val[2][2] = {{0, 0}, {0, 0}}; bool ok[2] = {false, false};
+  for (int a = 0; a < 2; a++) {
+    bool used = (a == 0);
+    for (uint8_t i = 0; i < prof->nInputs; i++) if (prof->inputs[i].addr == addrs[a]) used = true;
+    if (!used) continue;
+    ok[a] = mcpRead(addrs[a], 0x12, val[a][0]) && mcpRead(addrs[a], 0x13, val[a][1]);
+    if (ok[a]) Serial.printf("  0x%02X  port A = 0x%02X  port B = 0x%02X\n", addrs[a], val[a][0], val[a][1]);
+    else       Serial.printf("  0x%02X  NO ANSWER\n", addrs[a]);
+  }
+  for (uint8_t i = 0; i < prof->nInputs; i++) {
+    const InputDef &d = prof->inputs[i];
+    int a = (d.addr == MCP_MAIN) ? 0 : 1;
+    if (!ok[a]) { Serial.printf("  %-5s 0x%02X GP%c%u  not readable\n", d.name, d.addr, d.port ? 'B' : 'A', d.bit); continue; }
+    bool level = (val[a][d.port] >> d.bit) & 1;
+    Serial.printf("  %-5s 0x%02X GP%c%u  raw %-4s -> %-6s (active when %s)\n", d.name, d.addr, d.port ? 'B' : 'A', d.bit,
+                  level ? "HIGH" : "LOW", (level == d.activeHigh) ? "ACTIVE" : "idle", d.activeHigh ? "HIGH" : "LOW");
+  }
+  if (prof->hw == 2 && ok[0]) {   // v2 signals that are wired but not polled as inputs yet
+    Serial.printf("  (not polled) breakout INT GPA0 raw %s | touch INT GPB4 raw %s | lock GPA4 raw %s (pin is an input)\n",
+                  (val[0][0] & 0x01) ? "HIGH" : "LOW", (val[0][1] & 0x10) ? "HIGH" : "LOW", (val[0][0] & 0x10) ? "HIGH" : "LOW");
+  }
+  Serial.println("inputs done");
+}
+
 // ---------------- BLE (bench only) ----------------
 static volatile bool blePending = false;
 static uint8_t bleFrame[8];
@@ -606,6 +637,7 @@ static void handleLine(const String &s) {
     case '?': hwPrint(); cfgPrint(); lockPrint(); i2cProbe(true); return;
     case 'I': case 'i': i2cProbe(true); return;
     case 'S': case 's': i2cScan(); return;
+    case 'R': case 'r': inputsPrint(); return;
     case 'K': case 'k': lockConsole(t); return;
     case 'E': case 'e': { int n = sscanf(t, "%d %d", &a, &b); if (n >= 1) { emitEvent((uint8_t)a, n == 2 ? (uint8_t)b : 0); return; } break; }
     case 'C': case 'c': { int n = sscanf(t, "%d %d %d %d %d", &a, &b, &c, &d, &e);
@@ -618,7 +650,7 @@ static void handleLine(const String &s) {
     case 'G': case 'g': if (sscanf(t, "%d", &a) == 1 && a >= 0 && a <= 255) { cfg.group = a; cfgSave(); cfgPrint(); return; } break;
     case 'H': case 'h': if (sscanf(t, "%d", &a) == 1 && a >= 0 && a <= 2) { cfg.hw = a; cfgSave(); Serial.println("hardware setting saved; rebooting to apply"); delay(200); ESP.restart(); } break;
   }
-  Serial.println("? P pat r g b secs [strip] | C r g b secs [strip] | X | E src [state] | N px1 | M px2 | B bright | G group | H hw | K (lock) | I | S (i2c scan) | ?");
+  Serial.println("? P pat r g b secs [strip] | C r g b secs [strip] | X | E src [state] | N px1 | M px2 | B bright | G group | H hw | K (lock) | I | S (i2c scan) | R (raw inputs) | ?");
 }
 
 // ---------------- setup / loop ----------------

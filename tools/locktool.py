@@ -8,9 +8,12 @@ usage: locktool.py PORT DEST open|cancel [--secret HEX64] [--counter N] [--tampe
   DEST      the box, as '!xxxxxxxx' (also used as the box id inside the frame)
   --secret  64 hex chars. Default: the DUMMY bench secret 00..1f from the design document.
             Never provision a deployed box with the dummy secret.
-  --counter default: current Unix time
+  --counter default: current Unix time, taken AFTER connecting to the radio
   --tamper  flip one bit of the signature (the box must stay silent)
-  --wait    seconds to wait for a result (default 20)
+  --wait    seconds to wait for a result (default 30)
+
+Only a result carrying this command's counter is accepted. Results for other counters (for
+example one the radio queued after an earlier run had already exited) are reported and skipped.
 
 In Git Bash put DEST in single quotes: '!9716fb10'
 """
@@ -45,7 +48,7 @@ def fingerprint(secret_hex):
 
 def main(argv):
     args = list(argv)
-    opt = {"--secret": DUMMY_SECRET, "--counter": None, "--wait": "20"}
+    opt = {"--secret": DUMMY_SECRET, "--counter": None, "--wait": "30"}
     tamper = False
     if "--tamper" in args:
         tamper = True
@@ -63,12 +66,6 @@ def main(argv):
         sys.exit("secret must be 64 hex characters")
     secret = bytes.fromhex(secret_hex)
     box_id = int(dest[1:], 16)
-    counter = int(opt["--counter"]) if opt["--counter"] is not None else int(time.time())
-    frame = bytearray(build(TYPES[what], 0, box_id, counter, secret))
-    if tamper:
-        frame[18] ^= 0x01
-    frame = bytes(frame)
-
     import meshtastic.serial_interface
     from pubsub import pub
 
@@ -81,25 +78,43 @@ def main(argv):
         payload = bytes(d.get("payload", b""))
         frm = packet.get("fromId") or "!%08x" % packet.get("from", 0)
         if len(payload) == 19 and payload[1] == 0x21 and frm == dest:
-            got.append(payload)
+            got.append((time.time(), payload))
 
     pub.subscribe(on_rx, "meshtastic.receive")
+    t0 = time.time()
     iface = meshtastic.serial_interface.SerialInterface(port)
+    print("connected to %s in %.1f s" % (port, time.time() - t0))
+    counter = int(opt["--counter"]) if opt["--counter"] is not None else int(time.time())
+    frame = bytearray(build(TYPES[what], 0, box_id, counter, secret))
+    if tamper:
+        frame[18] ^= 0x01
+    frame = bytes(frame)
     print("secret fingerprint", fingerprint(secret_hex), "(DUMMY bench secret)" if secret_hex == DUMMY_SECRET else "")
     print("sending %s%s to %s  counter=%d" % (what, " TAMPERED" if tamper else "", dest, counter))
     print("frame", frame.hex(" "))
+    sent_at = time.time()
     iface.sendData(frame, destinationId=dest, portNum=260, channelIndex=1)
-    end = time.time() + float(opt["--wait"])
-    while time.time() < end and not got:
-        time.sleep(0.2)
+    end = sent_at + float(opt["--wait"])
+    seen = 0
+    answer = None
+    while time.time() < end and answer is None:
+        while seen < len(got) and answer is None:
+            when, payload = got[seen]
+            seen += 1
+            ok, res, ctr = check(payload, box_id, secret)
+            if ctr != counter:
+                print("skipping a result for counter %s (not this command; queued from an earlier run?)" % ctr)
+                continue
+            answer = (when, payload, ok, res)
+        time.sleep(0.1)
     iface.close()
-    if not got:
+    if answer is None:
         print("NO RESULT within %s s" % opt["--wait"], "(expected for a tampered frame)" if tamper else "")
-        return 2 if not tamper else 0
-    ok, res, ctr = check(got[0], box_id, secret)
-    print("result frame", got[0].hex(" "))
-    print("signature", "VALID" if ok else "INVALID", "| result", res, RESULTS.get(res, "?"), "| counter", ctr, "(matches)" if ctr == counter else "(DOES NOT MATCH)")
-    return 0 if ok and ctr == counter else 1
+        return 0 if tamper else 2
+    when, payload, ok, res = answer
+    print("result frame", payload.hex(" "))
+    print("result after %.1f s | signature %s | result %s %s | counter matches" % (when - sent_at, "VALID" if ok else "INVALID", res, RESULTS.get(res, "?")))
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

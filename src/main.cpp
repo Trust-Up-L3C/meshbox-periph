@@ -16,6 +16,8 @@
 //   DRY RUN ON EVERY BOARD: no pin is driven; an accepted open prints a line and flashes green.
 //   Console: K (status) | K <boxid 8 hex> <secret 64 hex> (provision, counter -> 0) | K T (self-test) | K ERASE.
 //   Needs radio firmware L0 (ec7ccc4 or later) on this box: older radios cut frames to 8 bytes.
+// V2-L1.1 (2026-12-03): console "S" = full I2C bus scan (0x08-0x77) for v2 board bring-up;
+//   lock self-test line reworded (it was exactly 64 bytes and stuck in the USB buffer).
 // NOT in V2-A (stubs only): button rings (PCA9685), lock (ADR-11), screen.
 //
 // Frame (8 bytes): ver=1 | cmd | p2 | p3 | p4 | p5 | p6 | p7
@@ -46,7 +48,7 @@
 #define LINK_BAUD 115200
 #define SDA_PIN 5
 #define SCL_PIN 6
-#define FW_VERSION "V2-L1"
+#define FW_VERSION "V2-L1.1"
 #define GPIO3_PIN 3            // v1: LED data.  v2: screen backlight (must be LOW at boot).
 
 #define V2_LED1_PIN 1          // v2 LED port 1 (D0). v1: J1 pin 11, bench strip 2 only.
@@ -179,6 +181,31 @@ static void i2cProbe(bool verbose) {
   if (verbose || m != mainPresent || b != brkPresent || p != pcaPresent)
     Serial.printf("i2c: main(0x27)=%s breakout(0x26)=%s rings(0x40)=%s\n", m ? "yes" : "NO", b ? "yes" : "no", p ? "yes" : "no");
   mainPresent = m; brkPresent = b; pcaPresent = p;
+}
+
+// Full bus scan for bring-up. Read-only: an empty write to each address, nothing is configured.
+// Blocks the loop while it runs (lights pause): ~0.1 s on a healthy bus, up to ~6 s on a stuck one.
+static const char *i2cName(uint8_t a) {
+  switch (a) {
+    case MCP_MAIN:  return "main expander";
+    case MCP_BRK:   return "breakout expander";
+    case PCA_RINGS: return "ring driver";
+    case 0x70:      return "ring driver all-call";
+    case 0x2E:      return "display touch";
+    case 0x51:      return "display clock";
+    default:        return "UNKNOWN";
+  }
+}
+static void i2cScan() {
+  uint32_t t0 = millis(); int found = 0;
+  Serial.println("i2c scan 0x08-0x77:");
+  for (uint8_t a = 0x08; a <= 0x77; a++) {
+    if (!i2cPresent(a)) continue;
+    found++;
+    Serial.printf("  0x%02X  %s\n", a, i2cName(a));
+  }
+  Serial.printf("i2c scan done: %d device(s) in %lu ms%s\n", found, (unsigned long)(millis() - t0),
+                found ? "" : "  (none: on a v2 board check that 12 V is connected)");
 }
 
 // ---------------- hardware revision ----------------
@@ -422,7 +449,7 @@ static void lockSelfTest() {
   uint8_t mac[8]; lockMac(sec, body, 11, mac);
   char fp[13]; lockFingerprint(sec, fp);
   bool ok1 = lockEq(mac, want, 8), ok2 = strcmp(fp, "6c86c6aac5fb") == 0;
-  Serial.printf("lock self-test: signature %s, fingerprint %s (%s)\n", ok1 ? "PASS" : "FAIL", ok2 ? "PASS" : "FAIL", fp);
+  Serial.printf("lock self-test: sig %s, fingerprint %s (%s)\n", ok1 ? "PASS" : "FAIL", ok2 ? "PASS" : "FAIL", fp);
 }
 // K | K T | K ERASE | K <boxid 8 hex> <secret 64 hex>
 static void lockConsole(const char *t) {
@@ -578,6 +605,7 @@ static void handleLine(const String &s) {
     case 'X': case 'x': patternStop(3, "console"); return;
     case '?': hwPrint(); cfgPrint(); lockPrint(); i2cProbe(true); return;
     case 'I': case 'i': i2cProbe(true); return;
+    case 'S': case 's': i2cScan(); return;
     case 'K': case 'k': lockConsole(t); return;
     case 'E': case 'e': { int n = sscanf(t, "%d %d", &a, &b); if (n >= 1) { emitEvent((uint8_t)a, n == 2 ? (uint8_t)b : 0); return; } break; }
     case 'C': case 'c': { int n = sscanf(t, "%d %d %d %d %d", &a, &b, &c, &d, &e);
@@ -590,7 +618,7 @@ static void handleLine(const String &s) {
     case 'G': case 'g': if (sscanf(t, "%d", &a) == 1 && a >= 0 && a <= 255) { cfg.group = a; cfgSave(); cfgPrint(); return; } break;
     case 'H': case 'h': if (sscanf(t, "%d", &a) == 1 && a >= 0 && a <= 2) { cfg.hw = a; cfgSave(); Serial.println("hardware setting saved; rebooting to apply"); delay(200); ESP.restart(); } break;
   }
-  Serial.println("? P pat r g b secs [strip] | C r g b secs [strip] | X | E src [state] | N px1 | M px2 | B bright | G group | H hw | K (lock) | I | ?");
+  Serial.println("? P pat r g b secs [strip] | C r g b secs [strip] | X | E src [state] | N px1 | M px2 | B bright | G group | H hw | K (lock) | I | S (i2c scan) | ?");
 }
 
 // ---------------- setup / loop ----------------

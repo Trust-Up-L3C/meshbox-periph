@@ -20,6 +20,8 @@
 //   lock self-test line reworded (it was exactly 64 bytes and stuck in the USB buffer).
 // V2-L1.2 (2026-12-03): console "R" = raw input readout (every input of the active profile with its
 //   pin, raw level and whether the firmware reads it as active), for v2 board bring-up. Read-only.
+// V2-L1.3 (2026-12-03): "?" reports whether Bluetooth is compiled in. Deployed builds use the
+//   platformio environment "deploy" (-D MESHBOX_NO_BLE); the default environment is the bench build.
 // NOT in V2-A (stubs only): button rings (PCA9685), lock (ADR-11), screen.
 //
 // Frame (8 bytes): ver=1 | cmd | p2 | p3 | p4 | p5 | p6 | p7
@@ -50,7 +52,7 @@
 #define LINK_BAUD 115200
 #define SDA_PIN 5
 #define SCL_PIN 6
-#define FW_VERSION "V2-L1.2"
+#define FW_VERSION "V2-L1.3"
 #define GPIO3_PIN 3            // v1: LED data.  v2: screen backlight (must be LOW at boot).
 
 #define V2_LED1_PIN 1          // v2 LED port 1 (D0). v1: J1 pin 11, bench strip 2 only.
@@ -222,7 +224,11 @@ static uint8_t hwDetect() {
 static uint8_t hwSeenAtBoot = 0;
 // Report only: safe to call at any time ("?"). Never re-selects the profile.
 static void hwPrint() {
-  Serial.printf("firmware: meshbox-periph %s\n", FW_VERSION);
+#ifndef MESHBOX_NO_BLE
+  Serial.printf("firmware: meshbox-periph %s  bluetooth: ON (bench build)\n", FW_VERSION);
+#else
+  Serial.printf("firmware: meshbox-periph %s  bluetooth: compiled out (deploy build)\n", FW_VERSION);
+#endif
   Serial.printf("hardware: using %s (setting=%u, detected at boot=%u)%s\n", prof->name, cfg.hw, hwSeenAtBoot,
                 (cfg.hw && hwSeenAtBoot && cfg.hw != hwSeenAtBoot) ? "  ** MISMATCH: check 'H' setting or USER button **" : "");
   if (!cfg.hw && !hwSeenAtBoot) Serial.println("hardware: no expander answered at boot, defaulted to v1. Set 'H 2' on a v2 board.");

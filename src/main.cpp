@@ -30,6 +30,12 @@
 // V2-B.2 (2026-12-07): LED colour order is a setting. Console "O n": 0 = automatic (v1 profile GRB,
 //   v2 profile RGB), 1 = GRB, 2 = RGB. Stored in NVS, applied at once. Reason: the WS2815 strips on
 //   the first v2 board showed green for a red command and blue for blue (bench, 2026-12-07) = RGB.
+// V2-B.3 (2026-12-07): door input polarity is a setting. Console "D n": 0 = contact closed means shut
+//   (default; pin LOW = closed, HIGH = open, as before), 1 = contact closed means open (pin LOW = open).
+//   For lock feedback switches wired to DOOR whose sense is the reverse of a door switch. Stored in NVS,
+//   applied at once, sends no event when changed. The event on the mesh is unchanged (source 8,
+//   state 1 = open, 0 = closed). With D 1 a missing or broken wire reads "closed".
+//   WRITTEN BEFORE ANY DOOR SWITCH OR LOCK WAS CONNECTED.
 // NOT in V2-A (stubs only): button rings (PCA9685), lock (ADR-11), screen.
 //
 // Frame (8 bytes): ver=1 | cmd | p2 | p3 | p4 | p5 | p6 | p7
@@ -60,7 +66,7 @@
 #define LINK_BAUD 115200
 #define SDA_PIN 5
 #define SCL_PIN 6
-#define FW_VERSION "V2-B.2"
+#define FW_VERSION "V2-B.3"
 #define GPIO3_PIN 3            // v1: LED data.  v2: screen backlight (must be LOW at boot).
 
 #define V2_LED1_PIN 1          // v2 LED port 1 (D0). v1: J1 pin 11, bench strip 2 only.
@@ -140,8 +146,8 @@ static const Profile PROFILE_V2 = {2, "v2 Carrier rev C",     {1, 8}, HARD_CAP_V
 static const Profile *prof = &PROFILE_V1;
 
 // ---------------- config (NVS) ----------------
-struct Config { uint16_t pixels[2]; uint8_t brightness; uint8_t group; uint8_t hw; uint8_t order; };   // order: 0 auto, 1 GRB, 2 RGB
-static Config cfg = {{6, 0}, 128, 0, 0, 0};
+struct Config { uint16_t pixels[2]; uint8_t brightness; uint8_t group; uint8_t hw; uint8_t order; uint8_t door; };   // order: 0 auto, 1 GRB, 2 RGB; door: 0 closed contact = shut, 1 = open
+static Config cfg = {{6, 0}, 128, 0, 0, 0, 0};
 static Preferences prefs;
 
 static void cfgLoad() {
@@ -152,11 +158,13 @@ static void cfgLoad() {
   cfg.group = prefs.getUChar("group", 0);
   cfg.hw = prefs.getUChar("hw", 0);
   cfg.order = prefs.getUChar("order", 0);
+  cfg.door = prefs.getUChar("door", 0);
   prefs.end();
   if (cfg.pixels[0] == 0 || cfg.pixels[0] > LED_COUNT_MAX) cfg.pixels[0] = 6;
   if (cfg.pixels[1] > LED_COUNT_MAX) cfg.pixels[1] = 0;
   if (cfg.hw > 2) cfg.hw = 0;
   if (cfg.order > 2) cfg.order = 0;
+  if (cfg.door > 1) cfg.door = 0;
 }
 static void cfgSave() {
   prefs.begin("meshbox", false);
@@ -166,6 +174,7 @@ static void cfgSave() {
   prefs.putUChar("group", cfg.group);
   prefs.putUChar("hw", cfg.hw);
   prefs.putUChar("order", cfg.order);
+  prefs.putUChar("door", cfg.door);
   prefs.end();
 }
 
@@ -616,6 +625,13 @@ static void pollLink() {
 #define MAX_INPUTS 12
 struct InputState { uint8_t stableCount; bool active; bool known; uint32_t lastEventMs; };
 static InputState inState[MAX_INPUTS];
+// Level that counts as active for this input. The door's sense can be reversed by the "D" setting.
+static bool inputActiveLevel(const InputDef &d) { return (d.source == SRC_DOOR && cfg.door) ? !d.activeHigh : d.activeHigh; }
+// Forget the door's last state so the next poll adopts the current one without sending an event.
+static void doorRebaseline() {
+  for (uint8_t i = 0; i < prof->nInputs && i < MAX_INPUTS; i++)
+    if (prof->inputs[i].source == SRC_DOOR) { inState[i].known = false; inState[i].stableCount = 0; }
+}
 #ifndef MESHBOX_NO_BLE
 static NimBLECharacteristic *evtChar = nullptr;
 #endif
@@ -654,7 +670,7 @@ static void pollInputs() {
     int a = slot(d.addr);
     if (!ok[a][d.port]) continue;
     bool level = (val[a][d.port] >> d.bit) & 1;
-    bool active = (level == d.activeHigh);
+    bool active = (level == inputActiveLevel(d));
     InputState &s = inState[i];
     if (!s.known) { s.known = true; s.active = active; s.stableCount = 0; continue; }   // adopt the boot state silently
     if (active != s.active) { if (++s.stableCount < DEBOUNCE_READS) continue; }
@@ -688,7 +704,9 @@ static void inputsPrint() {
     if (!ok[a]) { Serial.printf("  %-5s 0x%02X GP%c%u  not readable\n", d.name, d.addr, d.port ? 'B' : 'A', d.bit); continue; }
     bool level = (val[a][d.port] >> d.bit) & 1;
     Serial.printf("  %-5s 0x%02X GP%c%u  raw %-4s -> %-6s (active when %s)\n", d.name, d.addr, d.port ? 'B' : 'A', d.bit,
-                  level ? "HIGH" : "LOW", (level == d.activeHigh) ? "ACTIVE" : "idle", d.activeHigh ? "HIGH" : "LOW");
+                  level ? "HIGH" : "LOW", (level == inputActiveLevel(d)) ? "ACTIVE" : "idle", inputActiveLevel(d) ? "HIGH" : "LOW");
+    if (d.source == SRC_DOOR) Serial.printf("        door reads %s (setting D=%u: contact closed = %s)\n",
+                  (level == inputActiveLevel(d)) ? "OPEN" : "closed", cfg.door, cfg.door ? "open" : "shut");
   }
   if (prof->hw == 2 && ok[0]) {   // v2 signals that are wired but not polled as inputs yet
     Serial.printf("  (not polled) breakout INT GPA0 raw %s | touch INT GPB4 raw %s | lock GPA4 raw %s (pin is an input)\n",
@@ -728,10 +746,10 @@ static void bleSetup() {}
 
 // ---------------- console ----------------
 static void cfgPrint() {
-  Serial.printf("config: hw=%u(%s) strip1=%u px on GPIO%d%s  strip2=%u px on GPIO%d%s  brightness=%u (cap %u, effective %u) group=%u colour=%s%s\n",
+  Serial.printf("config: hw=%u(%s) strip1=%u px on GPIO%d%s  strip2=%u px on GPIO%d%s  brightness=%u (cap %u, effective %u) group=%u colour=%s%s door=%u(closed contact=%s)\n",
                 cfg.hw, prof->name, cfg.pixels[0], prof->ledPin[0], stripOn[0] ? "" : " (off)",
                 cfg.pixels[1], prof->ledPin[1], stripOn[1] ? "" : " (off)",
-                cfg.brightness, prof->hardCap, effBrightness(), cfg.group, orderIsRgb() ? "RGB" : "GRB", cfg.order ? "" : "(auto)");
+                cfg.brightness, prof->hardCap, effBrightness(), cfg.group, orderIsRgb() ? "RGB" : "GRB", cfg.order ? "" : "(auto)", cfg.door, cfg.door ? "open" : "shut");
 }
 static String line;
 static void handleLine(const String &s) {
@@ -757,9 +775,10 @@ static void handleLine(const String &s) {
     case 'B': case 'b': if (sscanf(t, "%d", &a) == 1 && a >= 0 && a <= 255) { cfg.brightness = a; cfgSave(); for (int k = 0; k < 2; k++) if (stripOn[k]) { strips[k].setBrightness(effBrightness()); dirty[k] = true; } cfgPrint(); return; } break;
     case 'G': case 'g': if (sscanf(t, "%d", &a) == 1 && a >= 0 && a <= 255) { cfg.group = a; cfgSave(); cfgPrint(); return; } break;
     case 'O': case 'o': if (sscanf(t, "%d", &a) == 1 && a >= 0 && a <= 2) { cfg.order = a; cfgSave(); patternStop(3, "reconfig"); stripsFlush(); stripsSetup(); cfgPrint(); return; } break;
+    case 'D': case 'd': if (sscanf(t, "%d", &a) == 1 && a >= 0 && a <= 1) { cfg.door = a; cfgSave(); doorRebaseline(); cfgPrint(); return; } break;
     case 'H': case 'h': if (sscanf(t, "%d", &a) == 1 && a >= 0 && a <= 2) { cfg.hw = a; cfgSave(); Serial.println("hardware setting saved; rebooting to apply"); delay(200); ESP.restart(); } break;
   }
-  Serial.println("? P pat r g b secs [strip] | C r g b secs [strip] | X | E src [state] | N px1 | M px2 | B bright | G group | H hw | O order (0 auto,1 GRB,2 RGB) | K (lock) | I | S (i2c scan) | R (raw inputs) | L mask bright fade mode [secs] (rings) | ?");
+  Serial.println("? P pat r g b secs [strip] | C r g b secs [strip] | X | E src [state] | N px1 | M px2 | B bright | G group | H hw | O order (0 auto,1 GRB,2 RGB) | D door (0 closed=shut,1 closed=open) | K (lock) | I | S (i2c scan) | R (raw inputs) | L mask bright fade mode [secs] (rings) | ?");
 }
 
 // ---------------- setup / loop ----------------

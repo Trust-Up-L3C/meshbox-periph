@@ -36,6 +36,8 @@
 //   applied at once, sends no event when changed. The event on the mesh is unchanged (source 8,
 //   state 1 = open, 0 = closed). With D 1 a missing or broken wire reads "closed".
 //   WRITTEN BEFORE ANY DOOR SWITCH OR LOCK WAS CONNECTED.
+// V2-B.4 (2026-12-10): "R" no longer makes the I2C library print an error line when an expander is
+//   absent (it probes the address first and reports NO ANSWER). Display only; no behaviour change.
 // NOT in V2-A (stubs only): button rings (PCA9685), lock (ADR-11), screen.
 //
 // Frame (8 bytes): ver=1 | cmd | p2 | p3 | p4 | p5 | p6 | p7
@@ -66,7 +68,7 @@
 #define LINK_BAUD 115200
 #define SDA_PIN 5
 #define SCL_PIN 6
-#define FW_VERSION "V2-B.3"
+#define FW_VERSION "V2-B.4"
 #define GPIO3_PIN 3            // v1: LED data.  v2: screen backlight (must be LOW at boot).
 
 #define V2_LED1_PIN 1          // v2 LED port 1 (D0). v1: J1 pin 11, bench strip 2 only.
@@ -694,7 +696,7 @@ static void inputsPrint() {
     bool used = (a == 0);
     for (uint8_t i = 0; i < prof->nInputs; i++) if (prof->inputs[i].addr == addrs[a]) used = true;
     if (!used) continue;
-    ok[a] = mcpRead(addrs[a], 0x12, val[a][0]) && mcpRead(addrs[a], 0x13, val[a][1]);
+    ok[a] = i2cPresent(addrs[a]) && mcpRead(addrs[a], 0x12, val[a][0]) && mcpRead(addrs[a], 0x13, val[a][1]);
     if (ok[a]) Serial.printf("  0x%02X  port A = 0x%02X  port B = 0x%02X\n", addrs[a], val[a][0], val[a][1]);
     else       Serial.printf("  0x%02X  NO ANSWER\n", addrs[a]);
   }

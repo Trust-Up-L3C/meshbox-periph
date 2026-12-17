@@ -20,6 +20,7 @@ Options:
     --src PATH      source to read FW_BUILD and the public key from (default src/main.cpp)
     --build N       TEST ONLY: sign with this build number instead of FW_BUILD
     --product TAG   TEST ONLY: sign with this product tag instead of TU-POD-PERIPH
+    --allow-test-build   TEST ONLY: sign a deliberately bad build (env test_crash / test_freeze)
 """
 import argparse
 import os
@@ -96,6 +97,7 @@ def main():
     ap.add_argument("--test-set")
     ap.add_argument("--build", type=int)
     ap.add_argument("--product")
+    ap.add_argument("--allow-test-build", action="store_true")
     a = ap.parse_args()
     if bool(a.out) == bool(a.test_set):
         die("give exactly one of --out FILE or --test-set FOLDER")
@@ -108,6 +110,12 @@ def main():
         die(a.inp + " does not look like ESP32 firmware")
     if fw[-8:] == MARKER:
         die(a.inp + " is already a signed update file")
+    if b"POD-TEST-BAD-BUILD" in fw:
+        if not a.allow_test_build:
+            die(a.inp + " is a deliberately BAD test build. It is only signed with --allow-test-build.")
+        print("signfw: ** WARNING: this is a deliberately BAD test build. Bench only. Delete the file after the test. **")
+    elif a.allow_test_build:
+        die("--allow-test-build was given but " + a.inp + " is not a test build")
     if not os.path.isfile(a.key):
         die("private key not found at " + a.key)
 

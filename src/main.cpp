@@ -60,6 +60,18 @@
 //   AND "W A" is 1, AND a password is set. USER: held for 5 s (after being seen released) opens it at any time.
 //   While open, the first pixel of the first strip pulses white unless a pattern is running. "W" and the page
 //   say what opened the window; "W" also shows what the last power-on decided (kept across a console restart).
+// V2-W.4a (2026-12-17): step W4a, a PROBE. No change to when the window opens or what it accepts.
+//   "W" now also shows: whether this run has reached its run-time mark; whether the framework was built with
+//   the boot loader's switch-back feature; and the state the boot loader gave the running slot at start-up.
+//   If that feature is on, the framework would confirm a new slot before setup() runs, hiding the state; this
+//   build takes that step over (verifyRollbackLater), records the state, then confirms the slot itself at once.
+// V2-W.4 (2026-12-17): step W4b, the safety net. Probe result: the boot loader puts a slot written by a Wi-Fi
+//   update ON TRIAL, and goes back to the previous slot if the pod restarts before the firmware confirms itself.
+//   This build confirms only after 60 s of running, with a watchdog on the main loop during that time, so a
+//   crash, a freeze or a power cut in the first minute all end on the previous firmware. No upload is accepted
+//   during the trial (it would overwrite the firmware being kept as the fallback). "W" and the page show the
+//   trial state and whether the other slot holds firmware that failed its trial. Console: backspace now works.
+//   POD_TEST_BAD (bench only, own build environments) makes a deliberately bad build to prove all this.
 // NOT in V2-A (stubs only): button rings (PCA9685), lock (ADR-11), screen.
 //
 // Frame (8 bytes): ver=1 | cmd | p2 | p3 | p4 | p5 | p6 | p7
@@ -89,6 +101,7 @@
 #include <Update.h>
 #include <esp_ota_ops.h>
 #include <mbedtls/pk.h>
+#include <esp_task_wdt.h>
 #endif
 
 // ---------------- fixed pins (same on both carriers) ----------------
@@ -97,8 +110,19 @@
 #define LINK_BAUD 115200
 #define SDA_PIN 5
 #define SCL_PIN 6
-#define FW_VERSION "V2-W.3"
-#define FW_BUILD 2             // whole number; raise by one for every build that is signed for pods. A pod refuses an update with a LOWER number.
+#ifndef POD_TEST_BAD
+#define FW_VERSION "V2-W.4"
+#else                          // BENCH ONLY: deliberately bad builds for the trial test. 1 = crash, 2 = freeze, 10 s after start.
+#ifdef MESHBOX_NO_BLE
+#error "POD_TEST_BAD must never be in a deploy build."
+#endif
+#if POD_TEST_BAD == 1
+#define FW_VERSION "V2-W.4 POD-TEST-BAD-BUILD crash"
+#else
+#define FW_VERSION "V2-W.4 POD-TEST-BAD-BUILD freeze"
+#endif
+#endif
+#define FW_BUILD 4             // whole number; raise by one for every build that is signed for pods. A pod refuses an update with a LOWER number.
 #define GPIO3_PIN 3            // v1: LED data.  v2: screen backlight (must be LOW at boot).
 
 #define V2_LED1_PIN 1          // v2 LED port 1 (D0). v1: J1 pin 11, bench strip 2 only.
@@ -776,7 +800,7 @@ static void bleSetup() {
 static void bleSetup() {}
 #endif
 
-// ---------------- Wi-Fi update window (step W3: hotspot, status page, SIGNED updates only, power-up and USER triggers) ----------------
+// ---------------- Wi-Fi update window (step W4: hotspot, status page, SIGNED updates only, power-up and USER triggers, trial after an update) ----------------
 #ifndef POD_NO_WIFI
 #define WW_NOCLIENT_MS    180000UL   // close if nobody has connected
 #define WW_AFTERCLIENT_MS 120000UL   // close this long after the last client leaves
@@ -789,6 +813,29 @@ static const char *wwSlot() { const esp_partition_t *p = esp_ota_get_running_par
 static char wwPass[64] = "";
 static uint8_t wwTrunMin = 10, wwAuto = 1;
 static bool wwPrevRan = false;                 // the run before this one reached "W T" minutes
+static bool wwMarked = false;                  // this run has reached "W T" minutes and saved its mark
+// Trial after an update. The boot loader marks a slot written by a Wi-Fi update as "pending verify" and, if the
+// pod restarts while it is still in that state, goes back to the previous slot. The framework would confirm the
+// slot before setup() runs; this tells it not to, so the firmware has to earn the confirmation (wwBackground).
+extern "C" bool verifyRollbackLater() { return true; }
+#define WW_TRIAL_MS 60000UL      // a new firmware confirms itself after running this long
+#define WW_TRIAL_WDT_S 8         // main loop silent this long during the trial = failed start
+static bool wwTrial = false;
+static char wwSlotAtBoot[40] = "not read";
+static const char *wwSlotStateName(char *buf, size_t n) {
+  esp_ota_img_states_t st;
+  esp_err_t e = esp_ota_get_state_partition(esp_ota_get_running_partition(), &st);
+  if (e != ESP_OK) { snprintf(buf, n, "no state recorded (code 0x%x)", (unsigned)e); return buf; }
+  switch (st) {
+    case ESP_OTA_IMG_NEW:            return "new";
+    case ESP_OTA_IMG_PENDING_VERIFY: return "on trial (pending verify)";
+    case ESP_OTA_IMG_VALID:          return "confirmed good (valid)";
+    case ESP_OTA_IMG_INVALID:        return "marked bad (invalid)";
+    case ESP_OTA_IMG_ABORTED:        return "abandoned (aborted)";
+    case ESP_OTA_IMG_UNDEFINED:      return "undefined";
+    default: snprintf(buf, n, "state %d", (int)st); return buf;
+  }
+}
 static char wwBootNote[72] = "not checked yet";
 // What the last genuine power-on decided. Kept in memory that survives a restart but not a power cut, so it can
 // still be read after opening the USB console (which restarts the periph).
@@ -831,6 +878,24 @@ static void wwPrint() {
   Serial.printf("wifi: open on power-up=%s, previous run needed=%u min, last close: %s\n", wwAuto ? "yes" : "no", wwTrunMin, ww.lastClose);
   Serial.printf("wifi: this start: %s\n", wwBootNote);
   Serial.printf("wifi: last power-on: %s\n", wwLastPowerOn.magic == WW_RTC_MAGIC ? wwLastPowerOn.text : "not recorded");
+  Serial.printf("wifi: this run has reached its %u-min mark: %s (up %lu s)\n", wwTrunMin, wwMarked ? "yes" : "no", (unsigned long)(millis() / 1000));
+  {
+    char b[40];
+#ifdef CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
+    const char *bl = "built in";
+#else
+    const char *bl = "NOT built in";
+#endif
+#ifdef CONFIG_APP_ROLLBACK_ENABLE
+    const char *ap = "built in";
+#else
+    const char *ap = "NOT built in";
+#endif
+    Serial.printf("update: slot %s state at start-up: %s; now: %s (boot loader switch-back %s, framework side %s)\n", wwSlot(), wwSlotAtBoot, wwSlotStateName(b, sizeof(b)), bl, ap);
+    if (wwTrial) Serial.printf("update: this firmware is ON TRIAL for another %ld s; a restart before then goes back to the previous firmware\n", (long)((WW_TRIAL_MS - millis()) / 1000) + 1);
+    const esp_partition_t *bad = esp_ota_get_last_invalid_partition();
+    if (bad) Serial.printf("update: slot %s holds firmware that FAILED its trial; the pod went back to this one\n", bad->label);
+  }
   Serial.printf("wifi: running from slot %s, build %u. Updates: signed files only, build %u or higher.\n", wwSlot(), (unsigned)FW_BUILD, (unsigned)FW_BUILD);
 }
 static void wwPage() {
@@ -841,6 +906,8 @@ static void wwPage() {
   h += "<p>Board: " + String(prof->name) + "</p>";
   h += "<p>Running from slot: " + String(wwSlot()) + "</p>";
   h += "<p>Update window opened by " + String(ww.openedBy) + ", " + String((millis() - ww.openedMs) / 1000) + " s ago.</p>";
+  if (wwTrial) h += "<p><b>This firmware is on trial after an update. Uploads are refused until it has run for a minute.</b></p>";
+  { const esp_partition_t *bad = esp_ota_get_last_invalid_partition(); if (bad) h += "<p><b>The last update failed its trial and the pod went back to this firmware.</b></p>"; }
   h += "<p>This pod accepts only signed pod update files, build " + String((unsigned)FW_BUILD) + " or higher.</p>";
   h += "<form method='POST' action='/update' enctype='multipart/form-data'><p><input type='file' name='fw'></p><p><input type='submit' value='Upload and restart'></p></form></body></html>";
   wwServer.sendHeader("Cache-Control", "no-store");
@@ -905,7 +972,8 @@ static void wwUploadChunk() {
     ww.uploading = true; ww.uploadOk = false; ww.uploadBytes = 0; ww.uploadErr[0] = 0; ww.newBuild = 0; wwTailLen = 0;
     Serial.printf("wifi: upload started (%s), running slot %s\n", up.filename.c_str(), wwSlot());
     wwShaStop(); mbedtls_md_init(&wwSha); wwShaLive = true;
-    if (mbedtls_md_setup(&wwSha, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 0) != 0 || mbedtls_md_starts(&wwSha) != 0) wwFail("could not start the hash");
+    if (wwTrial) wwFail("this firmware is still on trial after an update; try again in a minute");
+    else if (mbedtls_md_setup(&wwSha, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 0) != 0 || mbedtls_md_starts(&wwSha) != 0) wwFail("could not start the hash");
     else if (!Update.begin(UPDATE_SIZE_UNKNOWN)) wwFail(Update.errorString());
   } else if (up.status == UPLOAD_FILE_WRITE) {
     if (!ww.uploadErr[0]) wwFeed(up.buf, up.currentSize);
@@ -976,6 +1044,15 @@ static void wwOpen(const char *why) {
 }
 // Called once at the end of setup(): decide whether this start opens the window.
 static void wwBoot() {
+  { char b[40]; strlcpy(wwSlotAtBoot, wwSlotStateName(b, sizeof(b)), sizeof(wwSlotAtBoot)); }
+  esp_ota_img_states_t st;
+  if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY) {
+    wwTrial = true;
+    esp_task_wdt_init(WW_TRIAL_WDT_S, true);    // true = restart the chip if the watched task goes silent
+    enableLoopWDT();                            // the framework feeds it once per pass of loop()
+    Serial.printf("update: this firmware is ON TRIAL for %lu s; a restart before then goes back to the previous firmware\n", (unsigned long)(WW_TRIAL_MS / 1000));
+  }
+  { const esp_partition_t *bad = esp_ota_get_last_invalid_partition(); if (bad) Serial.printf("update: slot %s holds firmware that FAILED its trial; the pod went back to this one\n", bad->label); }
   esp_reset_reason_t r = esp_reset_reason();
   const char *why = nullptr;
   if (r != ESP_RST_POWERON) why = "not a power-on";
@@ -990,10 +1067,15 @@ static void wwBoot() {
 }
 // Runs whether the window is open or not: the run-time mark and the USER hold.
 static void wwBackground() {
-  static bool marked = false;
   uint32_t now = millis();
-  if (!marked && wwTrunMin && now >= (uint32_t)wwTrunMin * 60000UL) {
-    marked = true;
+  if (wwTrial && now >= WW_TRIAL_MS) {
+    if (esp_ota_mark_app_valid_cancel_rollback() == ESP_OK) {
+      wwTrial = false; disableLoopWDT();
+      Serial.println("update: trial passed after 60 s; this firmware is now confirmed");
+    }
+  }
+  if (!wwMarked && wwTrunMin && now >= (uint32_t)wwTrunMin * 60000UL) {
+    wwMarked = true;
     prefs.begin("meshbox", false); prefs.putUChar("wran", 1); prefs.end();
     Serial.printf("wifi: this run has reached %u min; the next power-on may open the window\n", wwTrunMin);
   }
@@ -1141,7 +1223,21 @@ void loop() {
   pollLink();
   pollInputs();
   if (blePending) { uint8_t f[8]; uint8_t n = bleLen; memcpy(f, bleFrame, n); blePending = false; handleFrame(f, n, "ble"); }
-  while (Serial.available()) { char c = Serial.read(); if (c == '\n' || c == '\r') { handleLine(line); line = ""; } else if (line.length() < 128) line += c; }
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\n' || c == '\r') { handleLine(line); line = ""; }
+    else if (c == 8 || c == 127) { if (line.length()) line.remove(line.length() - 1); }   // backspace
+    else if (c >= 32 && line.length() < 128) line += c;                                   // other control characters are dropped
+  }
+#ifdef POD_TEST_BAD
+  if (millis() > 10000) {
+#if POD_TEST_BAD == 1
+    Serial.println("TEST BUILD: crashing now"); Serial.flush(); delay(50); abort();
+#else
+    Serial.println("TEST BUILD: freezing now"); Serial.flush(); while (true) { }
+#endif
+  }
+#endif
   patternTick(0); patternTick(1);
   ringsTick();
   wwTick();

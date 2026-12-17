@@ -49,6 +49,11 @@
 //   enabled by POD_UNSIGNED_UPLOAD_BENCH below, which step W2 removes. A deploy build refuses to compile with it.
 //   Also: one Wi-Fi switch-off call at close (W0 printed un-init errors), trailing spaces tolerated in "W"
 //   commands, the browser's icon request answered quietly, running slot shown in "W" and on the page.
+// V2-W.2 (2026-12-17): step W2. The window now accepts SIGNED update files only; the unsigned bench switch is gone.
+//   An update file is firmware.bin plus a 101-byte trailer made by tools/signfw.py (product tag, build number,
+//   ECDSA P-256 signature). The pod writes the firmware to the spare slot as it arrives, holds the trailer back,
+//   and only if the signature, product tag and build number all pass does it switch slots. Anything else is
+//   refused and the running firmware carries on. FW_BUILD added: a file with a lower build number is refused.
 // NOT in V2-A (stubs only): button rings (PCA9685), lock (ADR-11), screen.
 //
 // Frame (8 bytes): ver=1 | cmd | p2 | p3 | p4 | p5 | p6 | p7
@@ -77,10 +82,7 @@
 #include <WebServer.h>
 #include <Update.h>
 #include <esp_ota_ops.h>
-#define POD_UNSIGNED_UPLOAD_BENCH 1   // STEP W1 ONLY: accepts ANY firmware file. Removed in step W2.
-#if defined(POD_UNSIGNED_UPLOAD_BENCH) && defined(MESHBOX_NO_BLE)
-#error "Unsigned Wi-Fi upload (step W1) must never be in a deploy build."
-#endif
+#include <mbedtls/pk.h>
 #endif
 
 // ---------------- fixed pins (same on both carriers) ----------------
@@ -89,7 +91,8 @@
 #define LINK_BAUD 115200
 #define SDA_PIN 5
 #define SCL_PIN 6
-#define FW_VERSION "V2-W.1"
+#define FW_VERSION "V2-W.2"
+#define FW_BUILD 1             // whole number; raise by one for every build that is signed for pods. A pod refuses an update with a LOWER number.
 #define GPIO3_PIN 3            // v1: LED data.  v2: screen backlight (must be LOW at boot).
 
 #define V2_LED1_PIN 1          // v2 LED port 1 (D0). v1: J1 pin 11, bench strip 2 only.
@@ -353,9 +356,9 @@ static uint8_t hwSeenAtBoot = 0;
 // Report only: safe to call at any time ("?"). Never re-selects the profile.
 static void hwPrint() {
 #ifndef MESHBOX_NO_BLE
-  Serial.printf("firmware: meshbox-periph %s  bluetooth: ON (bench build)\n", FW_VERSION);
+  Serial.printf("firmware: meshbox-periph %s (build %u)  bluetooth: ON (bench build)\n", FW_VERSION, (unsigned)FW_BUILD);
 #else
-  Serial.printf("firmware: meshbox-periph %s  bluetooth: compiled out (deploy build)\n", FW_VERSION);
+  Serial.printf("firmware: meshbox-periph %s (build %u)  bluetooth: compiled out (deploy build)\n", FW_VERSION, (unsigned)FW_BUILD);
 #endif
   Serial.printf("hardware: using %s (setting=%u, detected at boot=%u)%s\n", prof->name, cfg.hw, hwSeenAtBoot,
                 (cfg.hw && hwSeenAtBoot && cfg.hw != hwSeenAtBoot) ? "  ** MISMATCH: check 'H' setting or USER button **" : "");
@@ -767,14 +770,14 @@ static void bleSetup() {
 static void bleSetup() {}
 #endif
 
-// ---------------- Wi-Fi update window (step W1: hotspot, status page, UNSIGNED bench upload) ----------------
+// ---------------- Wi-Fi update window (step W2: hotspot, status page, SIGNED updates only) ----------------
 #ifndef POD_NO_WIFI
 #define WW_NOCLIENT_MS    180000UL   // close if nobody has connected
 #define WW_AFTERCLIENT_MS 120000UL   // close this long after the last client leaves
 #define WW_HARD_MS        600000UL   // close whatever is happening
 static WebServer wwServer(80);
 static struct { bool open; uint32_t openedMs; uint32_t lastClientMs; bool hadClient; uint8_t stations; char lastClose[28];
-                bool uploading; bool uploadOk; uint32_t uploadBytes; uint32_t restartAt; char uploadErr[48]; } ww = {false, 0, 0, false, 0, "never opened", false, false, 0, 0, ""};
+                bool uploading; bool uploadOk; uint32_t uploadBytes; uint32_t restartAt; char uploadErr[72]; uint32_t newBuild; } ww = {false, 0, 0, false, 0, "never opened", false, false, 0, 0, "", 0};
 static const char *wwSlot() { const esp_partition_t *p = esp_ota_get_running_partition(); return p ? p->label : "?"; }
 static char wwPass[64] = "";
 static uint8_t wwTrunMin = 10, wwAuto = 1;
@@ -799,52 +802,105 @@ static void wwPrint() {
   Serial.printf("wifi: window %s, name %s, password %s (fingerprint %s)\n", ww.open ? "OPEN" : "shut", ssid, wwPass[0] ? "set" : "NOT SET", fp);
   Serial.printf("wifi: open on power-up=%s, previous run needed=%u min (both stored, not used until step W3), last close: %s\n",
                 wwAuto ? "yes" : "no", wwTrunMin, ww.lastClose);
-  Serial.printf("wifi: running from slot %s. ** UNSIGNED upload enabled (bench step W1) - never deploy this build **\n", wwSlot());
+  Serial.printf("wifi: running from slot %s, build %u. Updates: signed files only, build %u or higher.\n", wwSlot(), (unsigned)FW_BUILD, (unsigned)FW_BUILD);
 }
 static void wwPage() {
   char ssid[16]; wwSsid(ssid, sizeof(ssid));
   String h = F("<!doctype html><html><head><meta name=viewport content='width=device-width,initial-scale=1'><title>Pod</title></head><body style='font-family:sans-serif;margin:2em'>");
   h += "<h2>Pod " + String(ssid) + "</h2>";
-  h += "<p>Periph firmware: <b>" FW_VERSION "</b></p>";
+  h += "<p>Periph firmware: <b>" FW_VERSION "</b>, build " + String((unsigned)FW_BUILD) + "</p>";
   h += "<p>Board: " + String(prof->name) + "</p>";
   h += "<p>Running from slot: " + String(wwSlot()) + "</p>";
   h += "<p>Update window open for " + String((millis() - ww.openedMs) / 1000) + " s.</p>";
-  h += "<p style='color:#b00'><b>BENCH BUILD (step W1): this page accepts ANY firmware file, unsigned.</b></p>";
+  h += "<p>This pod accepts only signed pod update files, build " + String((unsigned)FW_BUILD) + " or higher.</p>";
   h += "<form method='POST' action='/update' enctype='multipart/form-data'><p><input type='file' name='fw'></p><p><input type='submit' value='Upload and restart'></p></form></body></html>";
   wwServer.sendHeader("Cache-Control", "no-store");
   wwServer.send(200, "text/html", h);
 }
-// Upload: each chunk is written to the spare app slot as it arrives. The running firmware is not touched.
+// Signed updates. A pod update file is firmware.bin with a 101-byte trailer added by tools/signfw.py:
+//   product tag (16) | build number (4, low byte first) | signature length (1) | signature (72, zero padded) | "PODSIG01" (8)
+// The signature is ECDSA P-256 over the SHA-256 of everything before the signature-length byte
+// (the firmware, the product tag and the build number). The public key below can only CHECK a signature;
+// the private key that makes one is never in this file, this repository or the pod.
+#define WW_PRODUCT "TU-POD-PERIPH"
+#define WW_TRAILER 101
+static const char WW_PUBKEY[] =
+  "-----BEGIN PUBLIC KEY-----\n"
+  "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE5LQUYCBrpbzGZJVnB1zO2k/glIKs\n"
+  "C8FPbZWzwcLRxMKc+eoBtlSa1nQbuYnt05d0Ze5kx8tytfeKkrPj9Uq7Lg==\n"
+  "-----END PUBLIC KEY-----\n";
+static uint8_t wwTail[WW_TRAILER]; static size_t wwTailLen = 0;
+static mbedtls_md_context_t wwSha; static bool wwShaLive = false;
+static void wwShaStop() { if (wwShaLive) { mbedtls_md_free(&wwSha); wwShaLive = false; } }
+static void wwFail(const char *why) { if (!ww.uploadErr[0]) strlcpy(ww.uploadErr, why, sizeof(ww.uploadErr)); }   // first reason wins
+// Firmware bytes: add to the running hash and write to the spare app slot. The running firmware is not touched.
+static void wwEmit(const uint8_t *p, size_t n) {
+  if (!n || ww.uploadErr[0]) return;
+  mbedtls_md_update(&wwSha, p, n);
+  if (Update.write((uint8_t *)p, n) != n) wwFail(Update.errorString()); else ww.uploadBytes += n;
+}
+// Always keep the newest WW_TRAILER bytes back in wwTail; pass everything older on as firmware.
+static void wwFeed(const uint8_t *buf, size_t n) {
+  if (wwTailLen + n <= WW_TRAILER) { memcpy(wwTail + wwTailLen, buf, n); wwTailLen += n; return; }
+  size_t rel = wwTailLen + n - WW_TRAILER;                  // bytes now known not to be trailer
+  size_t fromTail = rel < wwTailLen ? rel : wwTailLen;
+  if (fromTail) { wwEmit(wwTail, fromTail); memmove(wwTail, wwTail + fromTail, wwTailLen - fromTail); wwTailLen -= fromTail; }
+  size_t fromBuf = rel - fromTail;
+  wwEmit(buf, fromBuf);
+  memcpy(wwTail + wwTailLen, buf + fromBuf, n - fromBuf); wwTailLen += n - fromBuf;
+}
+// Called once the whole file is in. True only if marker, signature, product tag and build number all pass.
+static bool wwCheckTrailer() {
+  if (wwTailLen < WW_TRAILER || memcmp(wwTail + 93, "PODSIG01", 8) != 0) { wwFail("not a signed pod update file"); return false; }
+  uint8_t sl = wwTail[20];
+  if (sl < 8 || sl > 72) { wwFail("not a signed pod update file"); return false; }
+  uint8_t digest[32];
+  mbedtls_md_update(&wwSha, wwTail, 20);                    // product tag and build number are signed too
+  mbedtls_md_finish(&wwSha, digest);
+  mbedtls_pk_context pk; mbedtls_pk_init(&pk);
+  bool keyOk = mbedtls_pk_parse_public_key(&pk, (const unsigned char *)WW_PUBKEY, sizeof(WW_PUBKEY)) == 0;
+  bool sigOk = keyOk && mbedtls_pk_verify(&pk, MBEDTLS_MD_SHA256, digest, sizeof(digest), wwTail + 21, sl) == 0;
+  mbedtls_pk_free(&pk);
+  if (!keyOk) { wwFail("the update key inside this firmware is unreadable"); return false; }
+  if (!sigOk) { wwFail("signature does not match"); return false; }
+  char tag[16]; memset(tag, 0, sizeof(tag)); strlcpy(tag, WW_PRODUCT, sizeof(tag));
+  if (memcmp(wwTail, tag, 16) != 0) { wwFail("signed for a different product"); return false; }
+  uint32_t b = (uint32_t)wwTail[16] | ((uint32_t)wwTail[17] << 8) | ((uint32_t)wwTail[18] << 16) | ((uint32_t)wwTail[19] << 24);
+  if (b < FW_BUILD) { char m[72]; snprintf(m, sizeof(m), "older build (%lu) than the one running (%u)", (unsigned long)b, (unsigned)FW_BUILD); wwFail(m); return false; }
+  ww.newBuild = b;
+  return true;
+}
 static void wwUploadChunk() {
   HTTPUpload &up = wwServer.upload();
   if (up.status == UPLOAD_FILE_START) {
-    ww.uploading = true; ww.uploadOk = false; ww.uploadBytes = 0; ww.uploadErr[0] = 0;
+    ww.uploading = true; ww.uploadOk = false; ww.uploadBytes = 0; ww.uploadErr[0] = 0; ww.newBuild = 0; wwTailLen = 0;
     Serial.printf("wifi: upload started (%s), running slot %s\n", up.filename.c_str(), wwSlot());
-    if (!Update.begin(UPDATE_SIZE_UNKNOWN)) { strlcpy(ww.uploadErr, Update.errorString(), sizeof(ww.uploadErr)); }
+    wwShaStop(); mbedtls_md_init(&wwSha); wwShaLive = true;
+    if (mbedtls_md_setup(&wwSha, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 0) != 0 || mbedtls_md_starts(&wwSha) != 0) wwFail("could not start the hash");
+    else if (!Update.begin(UPDATE_SIZE_UNKNOWN)) wwFail(Update.errorString());
   } else if (up.status == UPLOAD_FILE_WRITE) {
-    if (!ww.uploadErr[0]) {
-      if (Update.write(up.buf, up.currentSize) != up.currentSize) strlcpy(ww.uploadErr, Update.errorString(), sizeof(ww.uploadErr));
-      else ww.uploadBytes += up.currentSize;
-    }
+    if (!ww.uploadErr[0]) wwFeed(up.buf, up.currentSize);
   } else if (up.status == UPLOAD_FILE_END) {
-    if (!ww.uploadErr[0]) {
-      if (Update.end(true)) ww.uploadOk = true;                 // true = accept the size received; marks the spare slot as next to boot
-      else strlcpy(ww.uploadErr, Update.errorString(), sizeof(ww.uploadErr));
-    } else Update.abort();
-    ww.uploading = false;
+    // Update.end() is the step that marks the spare slot as the one to start from. It runs ONLY after the checks pass.
+    if (!ww.uploadErr[0] && wwCheckTrailer()) {
+      if (Update.end(true)) ww.uploadOk = true;               // true = accept the size received
+      else wwFail(Update.errorString());
+    }
+    if (!ww.uploadOk) Update.abort();
+    wwShaStop(); ww.uploading = false;
   } else if (up.status == UPLOAD_FILE_ABORTED) {
-    Update.abort(); ww.uploading = false; strlcpy(ww.uploadErr, "upload aborted", sizeof(ww.uploadErr));
+    Update.abort(); wwShaStop(); ww.uploading = false; ww.uploadErr[0] = 0; wwFail("upload aborted");
   }
 }
 static void wwUploadDone() {
   wwServer.sendHeader("Cache-Control", "no-store");
   if (ww.uploadOk) {
-    Serial.printf("wifi: upload complete, %lu bytes written to the spare slot; restarting into it\n", (unsigned long)ww.uploadBytes);
-    wwServer.send(200, "text/plain", "OK: " + String(ww.uploadBytes) + " bytes written. The pod is restarting into the new firmware.\n");
+    Serial.printf("wifi: upload complete, signature good, build %lu, %lu bytes written to the spare slot; restarting into it\n", (unsigned long)ww.newBuild, (unsigned long)ww.uploadBytes);
+    wwServer.send(200, "text/plain", "OK: signature good, build " + String(ww.newBuild) + ", " + String(ww.uploadBytes) + " bytes written. The pod is restarting into the new firmware.\n");
     ww.restartAt = millis() + 1500;
   } else {
-    Serial.printf("wifi: upload FAILED after %lu bytes: %s. Running firmware unchanged.\n", (unsigned long)ww.uploadBytes, ww.uploadErr[0] ? ww.uploadErr : "no file received");
-    wwServer.send(400, "text/plain", "FAILED: " + String(ww.uploadErr[0] ? ww.uploadErr : "no file received") + ". The running firmware is unchanged.\n");
+    Serial.printf("wifi: upload REFUSED after %lu bytes: %s. Running firmware unchanged.\n", (unsigned long)ww.uploadBytes, ww.uploadErr[0] ? ww.uploadErr : "no file received");
+    wwServer.send(400, "text/plain", "REFUSED: " + String(ww.uploadErr[0] ? ww.uploadErr : "no file received") + ". The running firmware is unchanged.\n");
   }
 }
 static void wwSetup() {

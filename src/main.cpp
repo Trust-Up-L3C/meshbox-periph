@@ -38,6 +38,12 @@
 //   WRITTEN BEFORE ANY DOOR SWITCH OR LOCK WAS CONNECTED.
 // V2-B.4 (2026-12-10): "R" no longer makes the I2C library print an error line when an expander is
 //   absent (it probes the address first and reports NO ANSWER). Display only; no behaviour change.
+// V2-W.0 (2026-12-17): Wi-Fi update window, step W0 of pod-wifi-update-window-design-2026-12-17.md.
+//   Hotspot + one status page + timeouts ONLY. There is NO firmware upload in this build.
+//   Opens only from the console ("W 1"), and only if a password of 12+ characters has been set ("W P ...").
+//   Closes: 3 min with nobody connected, 2 min after the last client leaves, 10 min at most, or "W 0".
+//   "W T" and "W A" are stored but not acted on until step W3 (power-up and USER triggers).
+//   Compile out with -D POD_NO_WIFI. WRITTEN WITHOUT A COMPILER: first build is the first compile.
 // NOT in V2-A (stubs only): button rings (PCA9685), lock (ADR-11), screen.
 //
 // Frame (8 bytes): ver=1 | cmd | p2 | p3 | p4 | p5 | p6 | p7
@@ -61,6 +67,10 @@
 #ifndef MESHBOX_NO_BLE          // deployed builds: -D MESHBOX_NO_BLE  (ADR-11)
 #include <NimBLEDevice.h>
 #endif
+#ifndef POD_NO_WIFI             // Wi-Fi update window; -D POD_NO_WIFI compiles it out
+#include <WiFi.h>
+#include <WebServer.h>
+#endif
 
 // ---------------- fixed pins (same on both carriers) ----------------
 #define LINK_RX_PIN 4
@@ -68,7 +78,7 @@
 #define LINK_BAUD 115200
 #define SDA_PIN 5
 #define SCL_PIN 6
-#define FW_VERSION "V2-B.4"
+#define FW_VERSION "V2-W.0"
 #define GPIO3_PIN 3            // v1: LED data.  v2: screen backlight (must be LOW at boot).
 
 #define V2_LED1_PIN 1          // v2 LED port 1 (D0). v1: J1 pin 11, bench strip 2 only.
@@ -746,6 +756,124 @@ static void bleSetup() {
 static void bleSetup() {}
 #endif
 
+// ---------------- Wi-Fi update window (step W0: hotspot + status page, no upload) ----------------
+#ifndef POD_NO_WIFI
+#define WW_NOCLIENT_MS    180000UL   // close if nobody has connected
+#define WW_AFTERCLIENT_MS 120000UL   // close this long after the last client leaves
+#define WW_HARD_MS        600000UL   // close whatever is happening
+static WebServer wwServer(80);
+static struct { bool open; uint32_t openedMs; uint32_t lastClientMs; bool hadClient; uint8_t stations; char lastClose[28]; } ww = {false, 0, 0, false, 0, "never opened"};
+static char wwPass[64] = "";
+static uint8_t wwTrunMin = 10, wwAuto = 1;
+
+static void wwSsid(char *out, size_t n) { uint64_t m = ESP.getEfuseMac(); snprintf(out, n, "pod-%02x%02x", (uint8_t)(m >> 32), (uint8_t)(m >> 40)); }
+static void wwFingerprint(char *out) {   // first 12 hex of SHA-256 of the password; never the password itself
+  uint8_t d[32];
+  mbedtls_md(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), (const uint8_t *)wwPass, strlen(wwPass), d);
+  for (int i = 0; i < 6; i++) sprintf(out + 2 * i, "%02x", d[i]);
+}
+static void wwLoad() {
+  prefs.begin("meshbox", true);
+  String p = prefs.getString("wpass", "");
+  wwTrunMin = prefs.getUChar("wtrun", 10);
+  wwAuto = prefs.getUChar("wauto", 1);
+  prefs.end();
+  strlcpy(wwPass, p.c_str(), sizeof(wwPass));
+}
+static void wwPrint() {
+  char fp[13] = "-"; if (wwPass[0]) wwFingerprint(fp);
+  char ssid[16]; wwSsid(ssid, sizeof(ssid));
+  Serial.printf("wifi: window %s, name %s, password %s (fingerprint %s)\n", ww.open ? "OPEN" : "shut", ssid, wwPass[0] ? "set" : "NOT SET", fp);
+  Serial.printf("wifi: open on power-up=%s, previous run needed=%u min (both stored, not used until step W3), last close: %s\n",
+                wwAuto ? "yes" : "no", wwTrunMin, ww.lastClose);
+}
+static void wwPage() {
+  char ssid[16]; wwSsid(ssid, sizeof(ssid));
+  String h = F("<!doctype html><html><head><meta name=viewport content='width=device-width,initial-scale=1'><title>Pod</title></head><body style='font-family:sans-serif;margin:2em'>");
+  h += "<h2>Pod " + String(ssid) + "</h2>";
+  h += "<p>Periph firmware: <b>" FW_VERSION "</b></p>";
+  h += "<p>Board: " + String(prof->name) + "</p>";
+  h += "<p>Update window open for " + String((millis() - ww.openedMs) / 1000) + " s.</p>";
+  h += "<p>Firmware upload is not in this build (step W0).</p></body></html>";
+  wwServer.sendHeader("Cache-Control", "no-store");
+  wwServer.send(200, "text/html", h);
+}
+static void wwSetup() {
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_OFF);
+  wwServer.on("/", wwPage);
+  wwServer.onNotFound([]() { wwServer.send(404, "text/plain", "not found"); });
+}
+static void wwClose(const char *why) {
+  if (!ww.open) return;
+  wwServer.stop();
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_OFF);
+  ww.open = false;
+  strlcpy(ww.lastClose, why, sizeof(ww.lastClose));
+  Serial.printf("wifi: window CLOSED (%s) after %lu s\n", why, (unsigned long)((millis() - ww.openedMs) / 1000));
+}
+static void wwOpen(const char *why) {
+  if (ww.open) { Serial.println("wifi: window already open"); return; }
+  if (strlen(wwPass) < 12) { Serial.println("wifi: no password set, window stays shut (use W P <password of 12 to 63 characters>)"); return; }
+  char ssid[16]; wwSsid(ssid, sizeof(ssid));
+  WiFi.mode(WIFI_AP);
+  if (!WiFi.softAP(ssid, wwPass, 1, 0, 1)) { Serial.println("wifi: hotspot failed to start"); WiFi.mode(WIFI_OFF); return; }
+  wwServer.begin();
+  ww.open = true; ww.openedMs = ww.lastClientMs = millis(); ww.hadClient = false; ww.stations = 0;
+  Serial.printf("wifi: window OPEN (%s), name %s, page http://%s/\n", why, ssid, WiFi.softAPIP().toString().c_str());
+}
+static void wwTick() {
+  if (!ww.open) return;
+  wwServer.handleClient();
+  uint32_t now = millis();
+  uint8_t n = WiFi.softAPgetStationNum();
+  if (n != ww.stations) { Serial.printf("wifi: %u client(s) connected\n", n); ww.stations = n; }
+  if (n) { ww.hadClient = true; ww.lastClientMs = now; }
+  if (now - ww.openedMs >= WW_HARD_MS) wwClose("10 min limit");
+  else if (!ww.hadClient && now - ww.openedMs >= WW_NOCLIENT_MS) wwClose("nobody connected");
+  else if (ww.hadClient && !n && now - ww.lastClientMs >= WW_AFTERCLIENT_MS) wwClose("client left");
+}
+static void wwConsole(const char *t) {
+  while (*t == ' ') t++;
+  if (*t == 0) { wwPrint(); return; }
+  if (t[0] == '1' && t[1] == 0) { wwOpen("console"); return; }
+  if (t[0] == '0' && t[1] == 0) { if (ww.open) wwClose("console"); else Serial.println("wifi: window is not open"); return; }
+  if ((t[0] | 0x20) == 'p' && t[1] == ' ') {
+    const char *p = t + 2; while (*p == ' ') p++;
+    if (strcasecmp(p, "ERASE") == 0) {
+      prefs.begin("meshbox", false); prefs.remove("wpass"); prefs.end();
+      wwPass[0] = 0; wwClose("password erased");
+      Serial.println("wifi: password erased, the window can no longer open"); return;
+    }
+    size_t n = strlen(p);
+    bool ok = (n >= 12 && n <= 63);
+    for (size_t i = 0; ok && i < n; i++) if (p[i] < 33 || p[i] > 126) ok = false;
+    if (!ok) { Serial.println("wifi: password must be 12 to 63 characters, no spaces"); return; }
+    wwClose("password changed");
+    strlcpy(wwPass, p, sizeof(wwPass));
+    prefs.begin("meshbox", false); prefs.putString("wpass", wwPass); prefs.end();
+    char fp[13]; wwFingerprint(fp);
+    Serial.printf("wifi: password set, fingerprint %s\n", fp); return;
+  }
+  if ((t[0] | 0x20) == 't' && t[1] == ' ') {
+    int m = atoi(t + 2);
+    if (m < 0 || m > 255) { Serial.println("wifi: minutes must be 0 to 255"); return; }
+    wwTrunMin = (uint8_t)m; prefs.begin("meshbox", false); prefs.putUChar("wtrun", wwTrunMin); prefs.end(); wwPrint(); return;
+  }
+  if ((t[0] | 0x20) == 'a' && t[1] == ' ' && (t[2] == '0' || t[2] == '1') && t[3] == 0) {
+    wwAuto = t[2] - '0'; prefs.begin("meshbox", false); prefs.putUChar("wauto", wwAuto); prefs.end(); wwPrint(); return;
+  }
+  Serial.println("wifi: use  W  |  W 1  |  W 0  |  W P <password>  |  W P ERASE  |  W T <minutes>  |  W A 0|1");
+}
+#else
+static void wwLoad() {}
+static void wwSetup() {}
+static void wwTick() {}
+static void wwPrint() { Serial.println("wifi: compiled out (POD_NO_WIFI)"); }
+static void wwConsole(const char *t) { (void)t; wwPrint(); }
+#endif
+
 // ---------------- console ----------------
 static void cfgPrint() {
   Serial.printf("config: hw=%u(%s) strip1=%u px on GPIO%d%s  strip2=%u px on GPIO%d%s  brightness=%u (cap %u, effective %u) group=%u colour=%s%s door=%u(closed contact=%s)\n",
@@ -760,13 +888,14 @@ static void handleLine(const String &s) {
   const char *t = s.c_str() + 1;
   switch (s[0]) {
     case 'X': case 'x': patternStop(3, "console"); return;
-    case '?': hwPrint(); cfgPrint(); lockPrint(); ringsPrint(); i2cProbe(true); return;
+    case '?': hwPrint(); cfgPrint(); lockPrint(); ringsPrint(); wwPrint(); i2cProbe(true); return;
     case 'I': case 'i': i2cProbe(true); return;
     case 'S': case 's': i2cScan(); return;
     case 'R': case 'r': inputsPrint(); return;
     case 'L': case 'l': { int n = sscanf(t, "%d %d %d %d %d", &a, &b, &c, &d, &e);
       if (n >= 4 && a >= 0 && a <= 15 && b >= 0 && b <= 255 && c >= 0 && c <= 255) { ringsCommand((uint8_t)a, (uint8_t)b, (uint8_t)c, (uint8_t)d, n == 5 ? (uint16_t)e : 0); return; } break; }
     case 'K': case 'k': lockConsole(t); return;
+    case 'W': case 'w': wwConsole(t); return;
     case 'E': case 'e': { int n = sscanf(t, "%d %d", &a, &b); if (n >= 1) { emitEvent((uint8_t)a, n == 2 ? (uint8_t)b : 0); return; } break; }
     case 'C': case 'c': { int n = sscanf(t, "%d %d %d %d %d", &a, &b, &c, &d, &e);
       if (n >= 4) { uint8_t sel = (n == 5) ? (e & 3) : 0; uint8_t f[8] = {1, 1, (uint8_t)(sel << 6), (uint8_t)a, (uint8_t)b, (uint8_t)c, (uint8_t)(d & 0xFF), (uint8_t)(d >> 8)}; handleFrame(f, 8, "console"); return; } break; }
@@ -780,7 +909,7 @@ static void handleLine(const String &s) {
     case 'D': case 'd': if (sscanf(t, "%d", &a) == 1 && a >= 0 && a <= 1) { cfg.door = a; cfgSave(); doorRebaseline(); cfgPrint(); return; } break;
     case 'H': case 'h': if (sscanf(t, "%d", &a) == 1 && a >= 0 && a <= 2) { cfg.hw = a; cfgSave(); Serial.println("hardware setting saved; rebooting to apply"); delay(200); ESP.restart(); } break;
   }
-  Serial.println("? P pat r g b secs [strip] | C r g b secs [strip] | X | E src [state] | N px1 | M px2 | B bright | G group | H hw | O order (0 auto,1 GRB,2 RGB) | D door (0 closed=shut,1 closed=open) | K (lock) | I | S (i2c scan) | R (raw inputs) | L mask bright fade mode [secs] (rings) | ?");
+  Serial.println("? P pat r g b secs [strip] | C r g b secs [strip] | X | E src [state] | N px1 | M px2 | B bright | G group | H hw | O order (0 auto,1 GRB,2 RGB) | D door (0 closed=shut,1 closed=open) | K (lock) | W (wifi window) | I | S (i2c scan) | R (raw inputs) | L mask bright fade mode [secs] (rings) | ?");
 }
 
 // ---------------- setup / loop ----------------
@@ -796,6 +925,7 @@ void setup() {
   Serial.begin(115200);
   cfgLoad();
   lockLoad();
+  wwLoad();
   periphLink.begin(LINK_BAUD, SERIAL_8N1, LINK_RX_PIN, LINK_TX_PIN);
 
   Wire.begin(SDA_PIN, SCL_PIN);
@@ -805,6 +935,7 @@ void setup() {
   hwSelect();
   stripsSetup();
   bleSetup();
+  wwSetup();
 
   randomSeed(esp_random());
   Serial.printf("meshbox-periph %s ready (link rx=%d tx=%d)\n", FW_VERSION, LINK_RX_PIN, LINK_TX_PIN);
@@ -819,5 +950,6 @@ void loop() {
   while (Serial.available()) { char c = Serial.read(); if (c == '\n' || c == '\r') { handleLine(line); line = ""; } else if (line.length() < 128) line += c; }
   patternTick(0); patternTick(1);
   ringsTick();
+  wwTick();
   stripsFlush();
 }

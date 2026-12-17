@@ -54,6 +54,12 @@
 //   ECDSA P-256 signature). The pod writes the firmware to the spare slot as it arrives, holds the trailer back,
 //   and only if the signature, product tag and build number all pass does it switch slots. Anything else is
 //   refused and the running firmware carries on. FW_BUILD added: a file with a lower build number is refused.
+// V2-W.3 (2026-12-17): step W3. The window now opens by itself and from the USER button.
+//   Power-up: opens only if the chip reports a genuine power-on, AND the previous run lasted at least "W T"
+//   minutes (default 10; one mark is saved to storage that long after start-up and cleared at the next start),
+//   AND "W A" is 1, AND a password is set. USER: held for 5 s (after being seen released) opens it at any time.
+//   While open, the first pixel of the first strip pulses white unless a pattern is running. "W" and the page
+//   say what opened the window; "W" also shows what the last power-on decided (kept across a console restart).
 // NOT in V2-A (stubs only): button rings (PCA9685), lock (ADR-11), screen.
 //
 // Frame (8 bytes): ver=1 | cmd | p2 | p3 | p4 | p5 | p6 | p7
@@ -91,8 +97,8 @@
 #define LINK_BAUD 115200
 #define SDA_PIN 5
 #define SCL_PIN 6
-#define FW_VERSION "V2-W.2"
-#define FW_BUILD 1             // whole number; raise by one for every build that is signed for pods. A pod refuses an update with a LOWER number.
+#define FW_VERSION "V2-W.3"
+#define FW_BUILD 2             // whole number; raise by one for every build that is signed for pods. A pod refuses an update with a LOWER number.
 #define GPIO3_PIN 3            // v1: LED data.  v2: screen backlight (must be LOW at boot).
 
 #define V2_LED1_PIN 1          // v2 LED port 1 (D0). v1: J1 pin 11, bench strip 2 only.
@@ -770,17 +776,36 @@ static void bleSetup() {
 static void bleSetup() {}
 #endif
 
-// ---------------- Wi-Fi update window (step W2: hotspot, status page, SIGNED updates only) ----------------
+// ---------------- Wi-Fi update window (step W3: hotspot, status page, SIGNED updates only, power-up and USER triggers) ----------------
 #ifndef POD_NO_WIFI
 #define WW_NOCLIENT_MS    180000UL   // close if nobody has connected
 #define WW_AFTERCLIENT_MS 120000UL   // close this long after the last client leaves
 #define WW_HARD_MS        600000UL   // close whatever is happening
+#define WW_USER_HOLD_MS   5000UL     // USER held this long opens the window
 static WebServer wwServer(80);
 static struct { bool open; uint32_t openedMs; uint32_t lastClientMs; bool hadClient; uint8_t stations; char lastClose[28];
-                bool uploading; bool uploadOk; uint32_t uploadBytes; uint32_t restartAt; char uploadErr[72]; uint32_t newBuild; } ww = {false, 0, 0, false, 0, "never opened", false, false, 0, 0, "", 0};
+                bool uploading; bool uploadOk; uint32_t uploadBytes; uint32_t restartAt; char uploadErr[72]; uint32_t newBuild; char openedBy[12]; } ww = {false, 0, 0, false, 0, "never opened", false, false, 0, 0, "", 0, ""};
 static const char *wwSlot() { const esp_partition_t *p = esp_ota_get_running_partition(); return p ? p->label : "?"; }
 static char wwPass[64] = "";
 static uint8_t wwTrunMin = 10, wwAuto = 1;
+static bool wwPrevRan = false;                 // the run before this one reached "W T" minutes
+static char wwBootNote[72] = "not checked yet";
+// What the last genuine power-on decided. Kept in memory that survives a restart but not a power cut, so it can
+// still be read after opening the USB console (which restarts the periph).
+RTC_NOINIT_ATTR static struct { uint32_t magic; char text[72]; } wwLastPowerOn;
+#define WW_RTC_MAGIC 0x57573033UL
+static const char *wwResetName(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON:  return "power-on";
+    case ESP_RST_SW:       return "software restart";
+    case ESP_RST_PANIC:    return "crash";
+    case ESP_RST_INT_WDT: case ESP_RST_TASK_WDT: case ESP_RST_WDT: return "watchdog";
+    case ESP_RST_BROWNOUT: return "low-voltage reset";
+    case ESP_RST_DEEPSLEEP: return "wake from sleep";
+    case ESP_RST_EXT:      return "reset pin";
+    default:               return "other restart";
+  }
+}
 
 static void wwSsid(char *out, size_t n) { uint64_t m = ESP.getEfuseMac(); snprintf(out, n, "pod-%02x%02x", (uint8_t)(m >> 32), (uint8_t)(m >> 40)); }
 static void wwFingerprint(char *out) {   // first 12 hex of SHA-256 of the password; never the password itself
@@ -793,15 +818,19 @@ static void wwLoad() {
   String p = prefs.getString("wpass", "");
   wwTrunMin = prefs.getUChar("wtrun", 10);
   wwAuto = prefs.getUChar("wauto", 1);
+  wwPrevRan = prefs.getUChar("wran", 0) != 0;
   prefs.end();
   strlcpy(wwPass, p.c_str(), sizeof(wwPass));
+  if (wwPrevRan) { prefs.begin("meshbox", false); prefs.putUChar("wran", 0); prefs.end(); }   // the mark is used once
 }
 static void wwPrint() {
   char fp[13] = "-"; if (wwPass[0]) wwFingerprint(fp);
   char ssid[16]; wwSsid(ssid, sizeof(ssid));
   Serial.printf("wifi: window %s, name %s, password %s (fingerprint %s)\n", ww.open ? "OPEN" : "shut", ssid, wwPass[0] ? "set" : "NOT SET", fp);
-  Serial.printf("wifi: open on power-up=%s, previous run needed=%u min (both stored, not used until step W3), last close: %s\n",
-                wwAuto ? "yes" : "no", wwTrunMin, ww.lastClose);
+  if (ww.open) Serial.printf("wifi: opened by %s, %lu s ago\n", ww.openedBy, (unsigned long)((millis() - ww.openedMs) / 1000));
+  Serial.printf("wifi: open on power-up=%s, previous run needed=%u min, last close: %s\n", wwAuto ? "yes" : "no", wwTrunMin, ww.lastClose);
+  Serial.printf("wifi: this start: %s\n", wwBootNote);
+  Serial.printf("wifi: last power-on: %s\n", wwLastPowerOn.magic == WW_RTC_MAGIC ? wwLastPowerOn.text : "not recorded");
   Serial.printf("wifi: running from slot %s, build %u. Updates: signed files only, build %u or higher.\n", wwSlot(), (unsigned)FW_BUILD, (unsigned)FW_BUILD);
 }
 static void wwPage() {
@@ -811,7 +840,7 @@ static void wwPage() {
   h += "<p>Periph firmware: <b>" FW_VERSION "</b>, build " + String((unsigned)FW_BUILD) + "</p>";
   h += "<p>Board: " + String(prof->name) + "</p>";
   h += "<p>Running from slot: " + String(wwSlot()) + "</p>";
-  h += "<p>Update window open for " + String((millis() - ww.openedMs) / 1000) + " s.</p>";
+  h += "<p>Update window opened by " + String(ww.openedBy) + ", " + String((millis() - ww.openedMs) / 1000) + " s ago.</p>";
   h += "<p>This pod accepts only signed pod update files, build " + String((unsigned)FW_BUILD) + " or higher.</p>";
   h += "<form method='POST' action='/update' enctype='multipart/form-data'><p><input type='file' name='fw'></p><p><input type='submit' value='Upload and restart'></p></form></body></html>";
   wwServer.sendHeader("Cache-Control", "no-store");
@@ -911,11 +940,26 @@ static void wwSetup() {
   wwServer.on("/update", HTTP_POST, wwUploadDone, wwUploadChunk);
   wwServer.onNotFound([]() { wwServer.send(404, "text/plain", "not found"); });
 }
+// Indicator: while the window is open the first pixel of the first working strip pulses white (2.4 s cycle).
+// A running pattern owns the strip, so the pulse waits for it to finish.
+static void wwPixel(bool on) {
+  static uint32_t last = 0; static bool lit = false;
+  int s = stripOn[0] ? 0 : (stripOn[1] ? 1 : -1);
+  if (s < 0 || pat[s].active) { lit = false; return; }
+  if (!on) { if (lit) { strips[s].setPixelColor(0, 0); dirty[s] = true; lit = false; } return; }
+  uint32_t now = millis();
+  if (now - last < 40) return;
+  last = now;
+  uint32_t ph = now % 2400UL;
+  uint8_t k = (uint8_t)(4 + (ph < 1200 ? ph : 2400 - ph) * 90 / 1200);
+  strips[s].setPixelColor(0, k, k, k); dirty[s] = true; lit = true;
+}
 static void wwClose(const char *why) {
   if (!ww.open) return;
   wwServer.stop();
   WiFi.mode(WIFI_OFF);            // one switch-off call (W0 used two and the Wi-Fi library printed un-init errors)
   ww.open = false;
+  wwPixel(false);
   strlcpy(ww.lastClose, why, sizeof(ww.lastClose));
   Serial.printf("wifi: window CLOSED (%s) after %lu s\n", why, (unsigned long)((millis() - ww.openedMs) / 1000));
 }
@@ -927,10 +971,47 @@ static void wwOpen(const char *why) {
   if (!WiFi.softAP(ssid, wwPass, 1, 0, 1)) { Serial.println("wifi: hotspot failed to start"); WiFi.mode(WIFI_OFF); return; }
   wwServer.begin();
   ww.open = true; ww.openedMs = ww.lastClientMs = millis(); ww.hadClient = false; ww.stations = 0;
+  strlcpy(ww.openedBy, why, sizeof(ww.openedBy));
   Serial.printf("wifi: window OPEN (%s), name %s, page http://%s/\n", why, ssid, WiFi.softAPIP().toString().c_str());
 }
+// Called once at the end of setup(): decide whether this start opens the window.
+static void wwBoot() {
+  esp_reset_reason_t r = esp_reset_reason();
+  const char *why = nullptr;
+  if (r != ESP_RST_POWERON) why = "not a power-on";
+  else if (!wwAuto) why = "power-up opening is turned off (W A 0)";
+  else if (wwTrunMin && !wwPrevRan) why = "previous run was too short";
+  else if (strlen(wwPass) < 12) why = "no password set";
+  if (why) snprintf(wwBootNote, sizeof(wwBootNote), "%s; window stays shut (%s)", wwResetName(r), why);
+  else     snprintf(wwBootNote, sizeof(wwBootNote), "%s; previous run long enough; window opened", wwResetName(r));
+  if (r == ESP_RST_POWERON) { wwLastPowerOn.magic = WW_RTC_MAGIC; strlcpy(wwLastPowerOn.text, wwBootNote, sizeof(wwLastPowerOn.text)); }
+  Serial.printf("wifi: this start: %s\n", wwBootNote);
+  if (!why) wwOpen("power-up");
+}
+// Runs whether the window is open or not: the run-time mark and the USER hold.
+static void wwBackground() {
+  static bool marked = false;
+  uint32_t now = millis();
+  if (!marked && wwTrunMin && now >= (uint32_t)wwTrunMin * 60000UL) {
+    marked = true;
+    prefs.begin("meshbox", false); prefs.putUChar("wran", 1); prefs.end();
+    Serial.printf("wifi: this run has reached %u min; the next power-on may open the window\n", wwTrunMin);
+  }
+  // USER must be seen released first, so a line that is stuck or read with the wrong polarity can never open the window.
+  static bool armed = false, fired = false; static uint32_t since = 0;
+  for (uint8_t i = 0; i < prof->nInputs && i < MAX_INPUTS; i++) {
+    if (prof->inputs[i].source != SRC_USER || !inState[i].known) continue;
+    if (!inState[i].active) { armed = true; fired = false; since = 0; }
+    else if (armed && !fired) {
+      if (!since) since = now ? now : 1;
+      else if (now - since >= WW_USER_HOLD_MS) { fired = true; Serial.println("wifi: USER held 5 s"); wwOpen("USER"); }
+    }
+  }
+}
 static void wwTick() {
+  wwBackground();
   if (!ww.open) return;
+  wwPixel(true);
   wwServer.handleClient();
   uint32_t now = millis();
   if (ww.restartAt && (int32_t)(now - ww.restartAt) >= 0) { Serial.println("wifi: restarting now"); Serial.flush(); delay(100); ESP.restart(); }
@@ -979,6 +1060,7 @@ static void wwConsole(const char *in) {
 }
 #else
 static void wwLoad() {}
+static void wwBoot() {}
 static void wwSetup() {}
 static void wwTick() {}
 static void wwPrint() { Serial.println("wifi: compiled out (POD_NO_WIFI)"); }
@@ -1052,6 +1134,7 @@ void setup() {
   Serial.printf("meshbox-periph %s ready (link rx=%d tx=%d)\n", FW_VERSION, LINK_RX_PIN, LINK_TX_PIN);
   cfgPrint();
   lockPrint();
+  wwBoot();
 }
 
 void loop() {

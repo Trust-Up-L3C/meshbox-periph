@@ -44,6 +44,11 @@
 //   Closes: 3 min with nobody connected, 2 min after the last client leaves, 10 min at most, or "W 0".
 //   "W T" and "W A" are stored but not acted on until step W3 (power-up and USER triggers).
 //   Compile out with -D POD_NO_WIFI. WRITTEN WITHOUT A COMPILER: first build is the first compile.
+// V2-W.1 (2026-12-17): step W1. Firmware upload over the window to the spare app slot, then restart into it.
+//   *** NO SIGNATURE CHECK IN THIS STEP. *** It exists only to prove the flash path on the bench and is
+//   enabled by POD_UNSIGNED_UPLOAD_BENCH below, which step W2 removes. A deploy build refuses to compile with it.
+//   Also: one Wi-Fi switch-off call at close (W0 printed un-init errors), trailing spaces tolerated in "W"
+//   commands, the browser's icon request answered quietly, running slot shown in "W" and on the page.
 // NOT in V2-A (stubs only): button rings (PCA9685), lock (ADR-11), screen.
 //
 // Frame (8 bytes): ver=1 | cmd | p2 | p3 | p4 | p5 | p6 | p7
@@ -70,6 +75,12 @@
 #ifndef POD_NO_WIFI             // Wi-Fi update window; -D POD_NO_WIFI compiles it out
 #include <WiFi.h>
 #include <WebServer.h>
+#include <Update.h>
+#include <esp_ota_ops.h>
+#define POD_UNSIGNED_UPLOAD_BENCH 1   // STEP W1 ONLY: accepts ANY firmware file. Removed in step W2.
+#if defined(POD_UNSIGNED_UPLOAD_BENCH) && defined(MESHBOX_NO_BLE)
+#error "Unsigned Wi-Fi upload (step W1) must never be in a deploy build."
+#endif
 #endif
 
 // ---------------- fixed pins (same on both carriers) ----------------
@@ -78,7 +89,7 @@
 #define LINK_BAUD 115200
 #define SDA_PIN 5
 #define SCL_PIN 6
-#define FW_VERSION "V2-W.0"
+#define FW_VERSION "V2-W.1"
 #define GPIO3_PIN 3            // v1: LED data.  v2: screen backlight (must be LOW at boot).
 
 #define V2_LED1_PIN 1          // v2 LED port 1 (D0). v1: J1 pin 11, bench strip 2 only.
@@ -756,13 +767,15 @@ static void bleSetup() {
 static void bleSetup() {}
 #endif
 
-// ---------------- Wi-Fi update window (step W0: hotspot + status page, no upload) ----------------
+// ---------------- Wi-Fi update window (step W1: hotspot, status page, UNSIGNED bench upload) ----------------
 #ifndef POD_NO_WIFI
 #define WW_NOCLIENT_MS    180000UL   // close if nobody has connected
 #define WW_AFTERCLIENT_MS 120000UL   // close this long after the last client leaves
 #define WW_HARD_MS        600000UL   // close whatever is happening
 static WebServer wwServer(80);
-static struct { bool open; uint32_t openedMs; uint32_t lastClientMs; bool hadClient; uint8_t stations; char lastClose[28]; } ww = {false, 0, 0, false, 0, "never opened"};
+static struct { bool open; uint32_t openedMs; uint32_t lastClientMs; bool hadClient; uint8_t stations; char lastClose[28];
+                bool uploading; bool uploadOk; uint32_t uploadBytes; uint32_t restartAt; char uploadErr[48]; } ww = {false, 0, 0, false, 0, "never opened", false, false, 0, 0, ""};
+static const char *wwSlot() { const esp_partition_t *p = esp_ota_get_running_partition(); return p ? p->label : "?"; }
 static char wwPass[64] = "";
 static uint8_t wwTrunMin = 10, wwAuto = 1;
 
@@ -786,6 +799,7 @@ static void wwPrint() {
   Serial.printf("wifi: window %s, name %s, password %s (fingerprint %s)\n", ww.open ? "OPEN" : "shut", ssid, wwPass[0] ? "set" : "NOT SET", fp);
   Serial.printf("wifi: open on power-up=%s, previous run needed=%u min (both stored, not used until step W3), last close: %s\n",
                 wwAuto ? "yes" : "no", wwTrunMin, ww.lastClose);
+  Serial.printf("wifi: running from slot %s. ** UNSIGNED upload enabled (bench step W1) - never deploy this build **\n", wwSlot());
 }
 static void wwPage() {
   char ssid[16]; wwSsid(ssid, sizeof(ssid));
@@ -793,22 +807,58 @@ static void wwPage() {
   h += "<h2>Pod " + String(ssid) + "</h2>";
   h += "<p>Periph firmware: <b>" FW_VERSION "</b></p>";
   h += "<p>Board: " + String(prof->name) + "</p>";
+  h += "<p>Running from slot: " + String(wwSlot()) + "</p>";
   h += "<p>Update window open for " + String((millis() - ww.openedMs) / 1000) + " s.</p>";
-  h += "<p>Firmware upload is not in this build (step W0).</p></body></html>";
+  h += "<p style='color:#b00'><b>BENCH BUILD (step W1): this page accepts ANY firmware file, unsigned.</b></p>";
+  h += "<form method='POST' action='/update' enctype='multipart/form-data'><p><input type='file' name='fw'></p><p><input type='submit' value='Upload and restart'></p></form></body></html>";
   wwServer.sendHeader("Cache-Control", "no-store");
   wwServer.send(200, "text/html", h);
+}
+// Upload: each chunk is written to the spare app slot as it arrives. The running firmware is not touched.
+static void wwUploadChunk() {
+  HTTPUpload &up = wwServer.upload();
+  if (up.status == UPLOAD_FILE_START) {
+    ww.uploading = true; ww.uploadOk = false; ww.uploadBytes = 0; ww.uploadErr[0] = 0;
+    Serial.printf("wifi: upload started (%s), running slot %s\n", up.filename.c_str(), wwSlot());
+    if (!Update.begin(UPDATE_SIZE_UNKNOWN)) { strlcpy(ww.uploadErr, Update.errorString(), sizeof(ww.uploadErr)); }
+  } else if (up.status == UPLOAD_FILE_WRITE) {
+    if (!ww.uploadErr[0]) {
+      if (Update.write(up.buf, up.currentSize) != up.currentSize) strlcpy(ww.uploadErr, Update.errorString(), sizeof(ww.uploadErr));
+      else ww.uploadBytes += up.currentSize;
+    }
+  } else if (up.status == UPLOAD_FILE_END) {
+    if (!ww.uploadErr[0]) {
+      if (Update.end(true)) ww.uploadOk = true;                 // true = accept the size received; marks the spare slot as next to boot
+      else strlcpy(ww.uploadErr, Update.errorString(), sizeof(ww.uploadErr));
+    } else Update.abort();
+    ww.uploading = false;
+  } else if (up.status == UPLOAD_FILE_ABORTED) {
+    Update.abort(); ww.uploading = false; strlcpy(ww.uploadErr, "upload aborted", sizeof(ww.uploadErr));
+  }
+}
+static void wwUploadDone() {
+  wwServer.sendHeader("Cache-Control", "no-store");
+  if (ww.uploadOk) {
+    Serial.printf("wifi: upload complete, %lu bytes written to the spare slot; restarting into it\n", (unsigned long)ww.uploadBytes);
+    wwServer.send(200, "text/plain", "OK: " + String(ww.uploadBytes) + " bytes written. The pod is restarting into the new firmware.\n");
+    ww.restartAt = millis() + 1500;
+  } else {
+    Serial.printf("wifi: upload FAILED after %lu bytes: %s. Running firmware unchanged.\n", (unsigned long)ww.uploadBytes, ww.uploadErr[0] ? ww.uploadErr : "no file received");
+    wwServer.send(400, "text/plain", "FAILED: " + String(ww.uploadErr[0] ? ww.uploadErr : "no file received") + ". The running firmware is unchanged.\n");
+  }
 }
 static void wwSetup() {
   WiFi.persistent(false);
   WiFi.mode(WIFI_OFF);
   wwServer.on("/", wwPage);
+  wwServer.on("/favicon.ico", []() { wwServer.send(204, "text/plain", ""); });
+  wwServer.on("/update", HTTP_POST, wwUploadDone, wwUploadChunk);
   wwServer.onNotFound([]() { wwServer.send(404, "text/plain", "not found"); });
 }
 static void wwClose(const char *why) {
   if (!ww.open) return;
   wwServer.stop();
-  WiFi.softAPdisconnect(true);
-  WiFi.mode(WIFI_OFF);
+  WiFi.mode(WIFI_OFF);            // one switch-off call (W0 used two and the Wi-Fi library printed un-init errors)
   ww.open = false;
   strlcpy(ww.lastClose, why, sizeof(ww.lastClose));
   Serial.printf("wifi: window CLOSED (%s) after %lu s\n", why, (unsigned long)((millis() - ww.openedMs) / 1000));
@@ -827,6 +877,8 @@ static void wwTick() {
   if (!ww.open) return;
   wwServer.handleClient();
   uint32_t now = millis();
+  if (ww.restartAt && (int32_t)(now - ww.restartAt) >= 0) { Serial.println("wifi: restarting now"); Serial.flush(); delay(100); ESP.restart(); }
+  if (ww.uploading) return;       // never close in the middle of an upload
   uint8_t n = WiFi.softAPgetStationNum();
   if (n != ww.stations) { Serial.printf("wifi: %u client(s) connected\n", n); ww.stations = n; }
   if (n) { ww.hadClient = true; ww.lastClientMs = now; }
@@ -834,8 +886,11 @@ static void wwTick() {
   else if (!ww.hadClient && now - ww.openedMs >= WW_NOCLIENT_MS) wwClose("nobody connected");
   else if (ww.hadClient && !n && now - ww.lastClientMs >= WW_AFTERCLIENT_MS) wwClose("client left");
 }
-static void wwConsole(const char *t) {
-  while (*t == ' ') t++;
+static void wwConsole(const char *in) {
+  char buf[96]; while (*in == ' ') in++;
+  strlcpy(buf, in, sizeof(buf));
+  for (int i = (int)strlen(buf) - 1; i >= 0 && (buf[i] == ' ' || buf[i] == '\r' || buf[i] == '\t'); i--) buf[i] = 0;   // trailing spaces
+  const char *t = buf;
   if (*t == 0) { wwPrint(); return; }
   if (t[0] == '1' && t[1] == 0) { wwOpen("console"); return; }
   if (t[0] == '0' && t[1] == 0) { if (ww.open) wwClose("console"); else Serial.println("wifi: window is not open"); return; }
